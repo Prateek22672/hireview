@@ -1,0 +1,11 @@
+# Dev-only heavy ML dependencies. Install with:
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# These pull torch (~2GB) and Whisper. Production uses browser STT + cloud LLM,
+# so these are NOT installed in the production slug.
+-r requirements.txt
+
+openai-whisper==20231117
+torch==2.3.1
+transformers==4.41.2
+sentence-transformers==3.0.1

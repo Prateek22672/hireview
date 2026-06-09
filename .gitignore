@@ -1,0 +1,45 @@
+# ── Secrets ──
+.env
+.env.local
+.env.*.local
+backend/.env
+backend/keys.doc.txt
+*.key
+*.pem
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+venv/
+.venv/
+env/
+.pytest_cache/
+
+# ── Node / Next.js ──
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+.vercel
+
+# ── DB / uploads (dev artefacts) ──
+*.db
+*.sqlite
+*.sqlite3
+backend/uploads/
+backend/interview.db
+
+# ── Editor / OS ──
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ── Logs ──
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

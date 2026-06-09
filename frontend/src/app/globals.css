@@ -1,0 +1,55 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+@import url('https://api.fontshare.com/v2/css?f[]=switzer@300,400,500,600,700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * { box-sizing: border-box; }
+  html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+  body { @apply bg-surface text-ink font-sans; }
+}
+
+@layer components {
+  .btn-primary {
+    @apply bg-ink text-white px-4 py-2 rounded-lg font-medium text-sm
+           hover:bg-ink/90 transition-all duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed
+           focus:outline-none focus:ring-2 focus:ring-ink/30;
+  }
+  .btn-secondary {
+    @apply bg-white text-ink border border-border px-4 py-2 rounded-lg
+           font-medium text-sm hover:bg-surface transition-all duration-150
+           focus:outline-none focus:ring-2 focus:ring-ink/10;
+  }
+  .btn-accent {
+    @apply bg-accent text-white px-4 py-2 rounded-lg font-medium text-sm
+           hover:bg-accent/90 transition-all duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+  }
+  .card {
+    @apply bg-white rounded-xl border border-border shadow-card p-6;
+  }
+  .card-hover {
+    @apply card hover:border-ink/20 hover:shadow-md transition-all duration-200 cursor-pointer;
+  }
+  .input {
+    @apply w-full border border-border rounded-lg px-3 py-2.5 text-sm
+           bg-white text-ink placeholder:text-muted
+           focus:outline-none focus:ring-2 focus:ring-ink/20 focus:border-ink/40
+           transition-all duration-150;
+  }
+  .label {
+    @apply block text-sm font-medium text-ink mb-1.5;
+  }
+  .badge {
+    @apply inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-medium;
+  }
+  .badge-success { @apply badge bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200; }
+  .badge-warning { @apply badge bg-amber-50 text-amber-700 ring-1 ring-amber-200; }
+  .badge-danger  { @apply badge bg-red-50 text-red-700 ring-1 ring-red-200; }
+  .badge-info    { @apply badge bg-blue-50 text-blue-700 ring-1 ring-blue-200; }
+  .badge-purple  { @apply badge bg-violet-50 text-violet-700 ring-1 ring-violet-200; }
+  .badge-neutral { @apply badge bg-stone-100 text-stone-600 ring-1 ring-stone-200; }
+}

@@ -1,0 +1,657 @@
+================================================================================
+HIREVIEW — END-TO-END WORKFLOW & SYSTEM ARCHITECTURE
+Engineering reference & study guide
+================================================================================
+Last updated: June 2026
+Audience: engineers learning the system; interview-talkable architecture notes.
+================================================================================
+
+
+TABLE OF CONTENTS
+
+  PART A — THE BUSINESS FLOWS
+    A1. Recruiter onboarding & job posting
+    A2. Candidate discovery (LinkedIn → /jobs board)
+    A3. Application → schedule-or-take-now decision
+    A4. The interview session (the hottest hot path)
+    A5. Scoring + report generation
+    A6. Recruiter review + hire decision
+
+  PART B — EVERY API CALL, IN ORDER
+    B1. Pre-interview (recruiter side)
+    B2. Pre-interview (candidate side)
+    B3. During interview
+    B4. Post-interview
+
+  PART C — LIBRARIES, BY LAYER
+
+  PART D — ARCHITECTURE NOTES
+    D1. What we use today
+    D2. What we don't use yet (and where it would fit)
+    D3. Cost model
+    D4. Failure modes and how we degrade
+
+  PART E — THE TWO SCHEDULING MODES
+    E1. "Take it now"
+    E2. "Schedule for later"
+
+
+================================================================================
+PART A — THE BUSINESS FLOWS
+================================================================================
+
+
+───────────────────────────────────────────────────────────────────────────────
+A1. RECRUITER ONBOARDING & JOB POSTING
+───────────────────────────────────────────────────────────────────────────────
+
+   [recruiter signs up] -> /auth/register
+            |
+            v
+   POST /api/v1/auth/register
+            |
+            | creates: User(role='recruiter'), Company
+            | returns: { user, access_token, refresh_token }
+            |
+            v
+   [Zustand persists token to localStorage]
+            |
+            v
+   /recruiter — dashboard, prefetches jobs/candidates/interviews
+            |
+            v
+   /recruiter/jobs/new — five-step wizard
+        Step 0 — Role + public listing toggle  (NEW: list at /jobs?)
+        Step 1 — Format (difficulty, total time, per-question time)
+        Step 2 — Topics (skill clusters)
+        Step 3 — Integrity (face-check interval, idle nudge, phone detect)
+        Step 4 — Review + custom must-ask questions
+            |
+            v
+   POST /api/v1/jobs/
+        - persists Job row with all config
+        - returns the new job ID
+            |
+            v
+   recruiter lands on Positions list — sees Public/Private badge,
+   one-click "copy public link" button
+
+
+───────────────────────────────────────────────────────────────────────────────
+A2. CANDIDATE DISCOVERY  (the LinkedIn-style smooth flow)
+───────────────────────────────────────────────────────────────────────────────
+
+   Candidate enters from one of:
+     (a) Direct hit on hireview.app/jobs            (organic / SEO)
+     (b) Shared link from LinkedIn / Slack / email
+     (c) Direct interview link (recruiter bulk-imported them)
+
+   For paths (a) and (b):
+
+   GET /jobs   (public, no auth)
+        -> GET /api/v1/public/jobs?q=<search>
+           - filters: is_active=True AND is_publicly_listed=True
+           - returns lightweight projection (no rubric, no integrity rules)
+        |
+        v
+   candidate scans list, searches by skill/title/company
+        |
+        v
+   click card -> /jobs/<id>
+        -> GET /api/v1/public/jobs/<id>
+           - full description, topics, interview duration, # questions
+        |
+        v
+   sticky apply form: name + email + phone + optional resume drop
+
+
+───────────────────────────────────────────────────────────────────────────────
+A3. APPLICATION → THE DECISION
+───────────────────────────────────────────────────────────────────────────────
+
+   candidate submits the apply form (multipart/form-data)
+        |
+        v
+   POST /api/v1/public/jobs/<id>/apply
+        - parses resume server-side (pdfplumber -> PyPDF2 cascade)
+        - finds-or-creates Candidate row
+        - DEDUPES by (job_id, email) — re-applying returns existing interview
+        - creates Interview(status=questions_generating)
+        - kicks off background task: _generate_questions_bg(interview_id)
+        - returns: { interview_id, link_path, status, message }
+        |
+        v
+   success screen shows:
+        - "Start interview now"      (immediate flow)
+        - "Copy link · take it later" (schedule yourself)
+        - the full URL so they can bookmark / email it
+        |
+        +---- candidate clicks "Start now"
+        |           |
+        |           v
+        |       /interview/<id>
+        |       (see Section A4)
+        |
+        +---- candidate copies link
+                    |
+                    v
+                they leave; the link works whenever they return.
+                If "Schedule for later" mode is enabled in the future,
+                this is where a calendar picker would go — see Part E.
+
+
+───────────────────────────────────────────────────────────────────────────────
+A4. THE INTERVIEW SESSION  (the hot path — most engineering complexity)
+───────────────────────────────────────────────────────────────────────────────
+
+  Phase: 'loading'  ───────────────────────────────────────────────────────────
+     GET /api/v1/interviews/<id>
+        - returns interview status + job config
+        - if status === 'questions_generating' -> phase becomes 'preparing'
+        - if status === 'questions_ready'      -> phase becomes 'ready'
+
+  Phase: 'preparing'  ─────────────────────────────────────────────────────────
+     Polls GET /api/v1/interviews/<id> every 5s
+     until interview.status flips to questions_ready/questions_failed.
+
+  Phase: 'ready'  ─────────────────────────────────────────────────────────────
+     Static splash with job title + intro copy + "Start Interview" button.
+     No backend calls.
+
+  Phase: 'preflight'  ─────────────────────────────────────────────────────────
+     navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+       — ONE permission prompt for both camera and microphone
+     [face-api.js] lazy-loads from /public/models on first interview
+        - tinyFaceDetector
+        - faceLandmark68Net
+        - faceRecognitionNet
+     User clicks "Capture face":
+        - scan overlay (horizontal sweep) appears
+        - face descriptor stored in faceRefDescriptorRef
+     If recruiter enabled phone detection:
+        - lazy-load TFJS + COCO-SSD from CDN
+        - model: lite_mobilenet_v2 (~6 MB)
+
+  Phase: 'interview'  ─────────────────────────────────────────────────────────
+     POST /api/v1/interviews/start/<id>
+        - flips status -> 'in_progress'
+        - returns: { intro_message, per_question_sec, total_seconds,
+                     questions[], opening_audio_b64 (if ElevenLabs key) }
+
+     [AI speaks intro via browser speechSynthesis API]
+     [auto-mic opens 250ms after AI finishes]
+
+     Loop per question:
+        [SpeechRecognition.onresult] -> liveTranscript updates
+        [intent matcher] checks against INTENT_PATTERNS
+           - "I don't know" / "skip" / "thank you" -> early submit with ack
+        [silence timer] 8s of silence after speech -> auto-submit
+        [idle ladder] 60s of NO speech -> AI says "Hey, are you there?"
+                      180s -> AI says "Let's move on" + auto-skip
+        [per-question cap] hard ceiling from job.per_question_seconds
+
+     POST /api/v1/interviews/submit-audio
+        body: { interview_id, transcript_text, question_id }
+        - persists user message + asks LLM for follow-up
+        - LLM call goes through tracked _call_llm() — cost logged
+        - returns: { ai_response, audio_b64, action, next_question }
+            action ∈ { 'follow_up', 'next_question', 'end_interview' }
+
+     If question is type='coding':
+        POST /api/v1/interviews/submit-code
+        body: { interview_id, code, language, question_id }
+
+     Periodic background calls (don't block the conversation):
+        [face-api.js] every face_check_interval_sec (default 60s)
+           - if match distance > 0.55 -> POST /interviews/cheat-flag
+           - WARNINGS DON'T DEDUCT IMMEDIATELY — 3 consecutive misses needed
+        [COCO-SSD]   every 10s
+           - if "cell phone" detected with score >= 0.55 -> cheat-flag
+        [visibilitychange listener]
+           - tab switch -> POST /interviews/cheat-flag {type:'tab_switch'}
+
+     User clicks End OR total_seconds expires:
+        POST /api/v1/interviews/end/<id>
+           - flips status -> 'completed'
+           - kicks off background task: _score_and_report(interview_id)
+           - returns immediately so the candidate isn't blocked on scoring
+
+  Phase: 'done'  ──────────────────────────────────────────────────────────────
+     "Interview complete." Candidate may close.
+
+
+───────────────────────────────────────────────────────────────────────────────
+A5. SCORING + REPORT GENERATION  (background, async)
+───────────────────────────────────────────────────────────────────────────────
+
+   _score_and_report(interview_id) runs in a FastAPI BackgroundTask:
+
+     1. Load Interview + Job + Candidate + InterviewMessages
+     2. Build transcript_text from messages
+     3. Call ai_service.score_interview(...)
+          - uses robust _extract_json() — handles prose/fenced/trailing-comma LLM output
+          - on JSON parse failure: calls _signal_based_fallback() which scores
+            based on transcript signal (e.g. "nothing nothing" -> 5/100)
+     4. Persist Interview.overall_score / topic_scores / strengths / weaknesses /
+        ai_recommendation / ai_summary / detailed_feedback
+     5. Generate PDF report via reportlab + save to UPLOAD_DIR (or R2 in prod)
+     6. Auto-set interview.hire_decision = 'in_review' if currently pending
+
+   The recruiter's Interviews page polls every 8s for any row where
+   status='completed' AND overall_score IS NULL — so the "Scoring…" pill
+   flips to a real score within ~30-60s of the interview ending.
+
+
+───────────────────────────────────────────────────────────────────────────────
+A6. RECRUITER REVIEW
+───────────────────────────────────────────────────────────────────────────────
+
+   /recruiter/interviews
+     - GET /api/v1/interviews/ (auth: recruiter)
+     - client-side filter + search (instant, no round trip)
+     - row click on candidate name OR FileText icon -> /recruiter/reports/<id>
+
+   /recruiter/reports/<id>
+     - GET /api/v1/reports/<id>
+     - shows: overall score ring, integrity ring, AI recommendation,
+       core-score bars, topic radar, strengths/weaknesses,
+       integrity flag timeline, full transcript
+
+   Decision update:
+     - PATCH /api/v1/interviews/<id>/decision { decision, note? }
+       decision ∈ { pending, in_review, in_process, accepted, rejected }
+     - the candidate sees this on /dashboard in real-time (15s poll)
+
+
+================================================================================
+PART B — EVERY API CALL, IN ORDER
+================================================================================
+
+
+───────────────────────────────────────────────────────────────────────────────
+B1. PRE-INTERVIEW — RECRUITER SIDE
+───────────────────────────────────────────────────────────────────────────────
+
+   ENDPOINT                                AUTH       OPERATION       LATENCY (typical)
+   --------------------------------------- ---------- --------------- ----------------
+   POST /auth/register                     none       create user     ~50ms
+   POST /auth/login                        none       login           ~80ms
+   GET  /jobs/                             recruiter  list jobs       ~30ms
+   POST /jobs/                             recruiter  create job      ~40ms
+   GET  /candidates/                       recruiter  list candidates ~30ms
+   GET  /interviews/                       recruiter  list interviews ~50ms
+   POST /interviews/                       recruiter  create one      ~30ms (then bg LLM)
+   POST /interviews/bulk                   recruiter  create N        ~50ms + N bg
+   POST /candidates/parse-resume           recruiter  parse only      80-300ms
+   GET  /insights/summary?days=30          recruiter  cost summary    ~40ms
+   GET  /insights/recent                   recruiter  live call feed  ~50ms
+
+───────────────────────────────────────────────────────────────────────────────
+B2. PRE-INTERVIEW — CANDIDATE SIDE
+───────────────────────────────────────────────────────────────────────────────
+
+   ENDPOINT                                AUTH       OPERATION       LATENCY
+   --------------------------------------- ---------- --------------- ----------------
+   GET  /public/jobs?q=...                 none       public board    ~30ms
+   GET  /public/jobs/<id>                  none       job detail      ~20ms
+   POST /public/jobs/<id>/apply            none       apply +parse    ~300ms + bg LLM
+   GET  /interviews/access/<token>         none       open by token   ~30ms
+   GET  /interviews/<id>                   any        poll status     ~30ms (every 5s during preparing)
+
+───────────────────────────────────────────────────────────────────────────────
+B3. DURING THE INTERVIEW
+───────────────────────────────────────────────────────────────────────────────
+
+   ENDPOINT                                AUTH       OPERATION             LATENCY
+   --------------------------------------- ---------- --------------------- ----------------
+   POST /interviews/start/<id>             none       start session         ~100ms (no LLM)
+   POST /interviews/submit-audio           none       transcript -> LLM     800-1500ms (Groq)
+                                                                            ~20s   (local Ollama)
+   POST /interviews/submit-code            none       code submission       similar to above
+   POST /interviews/cheat-flag             none       integrity event       ~20ms
+   POST /interviews/end/<id>               none       finish session        ~50ms (then bg score)
+
+   Notes:
+     - submit-audio sends TEXT not audio. The browser already transcribed it.
+       Whisper / server-side STT is INSTALLED but OFF the hot path.
+     - audio_b64 in the response is the AI's spoken reply when ElevenLabs is
+       enabled. With the current free-tier config it's null -> browser TTS
+       speaks instead.
+
+───────────────────────────────────────────────────────────────────────────────
+B4. POST-INTERVIEW
+───────────────────────────────────────────────────────────────────────────────
+
+   Trigger              Endpoint                            Operation
+   -------------------- ----------------------------------- -----------------------
+   end interview        (no direct call)                    BackgroundTask runs:
+                                                              1. score_interview LLM call
+                                                              2. write Interview row
+                                                              3. generate PDF (reportlab)
+                                                              4. update hire_decision
+   recruiter opens      GET  /reports/<id>                  full report JSON
+     report             GET  /reports/<id>/pdf              PDF download
+   recruiter decides    PATCH /interviews/<id>/decision     update hire decision
+   candidate dashboard  GET  /interviews/mine               sees new decision (15s poll)
+
+
+================================================================================
+PART C — LIBRARIES, BY LAYER
+================================================================================
+
+
+───────────────────────────────────────────────────────────────────────────────
+FRONTEND (Next.js 14 — App Router, React 18)
+───────────────────────────────────────────────────────────────────────────────
+
+   Routing / SSR
+     - next                            App Router + server components
+     - react, react-dom                obviously
+
+   State / Data
+     - @tanstack/react-query           server-state cache (staleTime 60s,
+                                       gcTime 10min, refetch-on-focus OFF)
+     - zustand + persist middleware    client-only auth state with hydration guard
+     - axios                           HTTP client (single instance with
+                                       Authorization interceptor)
+
+   Forms
+     - react-hook-form                 uncontrolled forms, low re-render
+     - zod                             schema validation
+     - @hookform/resolvers/zod         glue
+
+   Voice (the interesting part)
+     - Web Speech API: SpeechSynthesis        (browser native — AI voice)
+     - Web Speech API: SpeechRecognition      (browser native — STT, $0)
+     - WebAudio API: AnalyserNode             (real-time mic level meter)
+
+   Vision / proctoring
+     - face-api.js                     TinyFaceDetector + landmark + recognition
+                                       (loads from /models on demand)
+     - @tensorflow/tfjs (CDN)          via <script>, lazy
+     - @tensorflow-models/coco-ssd     phone / second-device detection, lazy
+
+   Code editor
+     - @monaco-editor/react            VSCode editor for coding questions
+     - monaco-editor                   underlying engine
+
+   Charts
+     - recharts                        radar + bar charts in reports
+
+   UI utility
+     - lucide-react                    icon set (Mic, Camera, etc.)
+     - react-hot-toast                 notifications
+     - react-dropzone                  the resume drop zones
+     - date-fns                        formatting
+
+   Styling
+     - tailwindcss                     base utility classes
+     - inline-styles (deliberate)      most pages use inline-style design tokens
+                                       (Switzer / thin black borders / sage accent)
+
+───────────────────────────────────────────────────────────────────────────────
+BACKEND (FastAPI on Python 3.11)
+───────────────────────────────────────────────────────────────────────────────
+
+   Web / async
+     - fastapi                         routing + dependency injection
+     - uvicorn[standard]               ASGI server (websockets via socketio)
+     - python-socketio                 real-time channel (used for cheat
+                                       events; mostly cosmetic right now)
+     - python-multipart                form/file uploads
+     - aiofiles                        async file IO
+     - httpx                           async HTTP client (LLM calls)
+
+   ORM / DB
+     - sqlalchemy 2.x                  ORM. Engine picks SQLite (dev) or
+                                       Postgres (prod) automatically based on
+                                       DATABASE_URL. Auto-rewrites
+                                       postgres:// -> postgresql://
+     - alembic                         migrations (currently using ad-hoc
+                                       ALTER TABLE in main.py — should move
+                                       to Alembic before scale)
+     - psycopg2-binary                 Postgres driver
+
+   Auth
+     - python-jose[cryptography]       JWT
+     - passlib[bcrypt]                 password hashing
+     - bcrypt==4.2.1                   pinned: passlib 1.7.4 incompatible with bcrypt 5
+
+   Config
+     - pydantic v2                     models
+     - pydantic-settings               .env loading
+
+   LLM providers (multi-provider abstraction)
+     - openai                          OpenAI SDK
+     - anthropic                       Anthropic SDK
+     - httpx                           used directly for Ollama + Groq (no SDK)
+
+   Resume parsing (cascading)
+     - pdfplumber                      PRIMARY — layout-aware
+     - PyPDF2                          fallback
+     - python-docx                     DOCX text + tables
+
+   Storage
+     - boto3                           S3 / R2 / B2 compatible
+     - (local disk)                    dev fallback
+
+   PDF generation
+     - reportlab                       interview report PDFs
+
+   Cost tracking (in-house)
+     - services/cost_tracker.py        writes ApiCallLog rows with per-call
+                                       token + price computation
+
+   Optional / dev-only
+     - openai-whisper                  installed; not on hot path
+     - torch                           dev-only (whisper)
+     - transformers                    dev-only
+
+───────────────────────────────────────────────────────────────────────────────
+INFRASTRUCTURE (deploy plan, not yet live)
+───────────────────────────────────────────────────────────────────────────────
+
+   Frontend:   Vercel (Hobby -> Pro)
+   Backend:    Render Web Service (Starter, $7/mo)
+   Database:   Render Postgres (Starter, $7/mo)
+   Queue/cache: Upstash Redis (free tier)
+   Storage:    Cloudflare R2 ($0 egress)
+   LLM:        Groq (free tier 14k req/day) or OpenAI gpt-4o-mini
+   Domain:     Cloudflare DNS
+   Errors:     Sentry (free tier)
+
+   See deploy.md / Roadmap-Phases-Deployment.txt for the full migration plan.
+
+
+================================================================================
+PART D — ARCHITECTURE NOTES
+================================================================================
+
+
+───────────────────────────────────────────────────────────────────────────────
+D1. WHAT WE USE TODAY  (the honest baseline)
+───────────────────────────────────────────────────────────────────────────────
+
+   Persistence
+     SQLite in dev. Postgres-compatible in prod. SQLAlchemy 2.x abstracts both.
+
+   Background work
+     FastAPI BackgroundTasks. Same-process, non-durable. Survives a single
+     request but dies on server restart — see D2 for the upgrade path.
+
+   Cache
+     - Frontend: React Query in-memory cache, staleTime 60s, gcTime 10min
+     - Frontend: Zustand persist (auth only) -> localStorage
+     - Frontend: Next.js prefetch on <Link prefetch=true> + qc.prefetchQuery
+                 on dashboard mount to warm sibling routes
+     - Backend: NO Redis. Every read hits Postgres.
+     - Backend: Ollama keeps the model warm in-process; cold start is the
+                first request's tax.
+
+   CDN
+     - Public assets via Vercel's edge (when deployed). The /public/models
+       folder for face-api.js is currently served straight from the Next.js
+       static directory — should be moved to a CDN for production.
+
+   Real-time
+     - Socket.IO is mounted but only emits cheat_event; not load-bearing.
+     - Status polling (5s during preparing, 8s during in-progress) is the
+       primary "real-time" mechanism. Cheap, simple, durable.
+
+   Auth
+     - JWT in Authorization header. Refresh-token flow exists but isn't
+       currently wired on the frontend — short-lived access tokens (24h).
+
+   Observability
+     - Cost tracker logs every LLM call to api_call_log.
+     - Otherwise: print() statements + console.log. Sentry not yet wired.
+
+───────────────────────────────────────────────────────────────────────────────
+D2. WHAT WE DON'T USE YET (and where it would fit)
+───────────────────────────────────────────────────────────────────────────────
+
+   Redis
+     Right candidate slot — but not yet plumbed. Where it would help:
+       (a) Rate limiting the public /apply endpoint
+       (b) Job-queue persistence for question generation + scoring
+           (BackgroundTasks die on restart — Celery + Redis fixes this)
+       (c) Caching the /public/jobs list (changes rarely, hit often)
+       (d) Idempotency keys for /apply to dedupe across retries
+     Estimated effort: ~1 day to wire Celery + Redis + queue the two
+     background workflows we already have.
+
+   CDN for face-api.js models
+     Currently served from /public/models on the same origin as the app.
+     Resume parsing models (when we add spaCy / OCR) will be ~50MB+. Moving
+     to Cloudflare R2 with edge caching cuts the candidate's first-load
+     time by ~2 seconds.
+
+   Embeddings / vector store
+     For Phase 3 RAG: resume + JD embeddings via OpenAI
+     text-embedding-3-small, stored in pgvector on the existing Postgres.
+     Avoids adding Pinecone for now.
+
+   Read replicas
+     Not needed until ~10x our traffic. The Insights page is the only thing
+     that could push read load enough to consider one.
+
+   Server-side STT (Whisper)
+     Code path exists but is unused. Browser STT is free, sufficient, and
+     offloads CPU. Switch to Groq Whisper API ($0.0001/min, 10x more
+     accurate on accents) when we have paying enterprise customers.
+
+   Search
+     Search is in-memory client-side filtering today. Fine until we have
+     >1000 interviews per recruiter. Postgres full-text or Meilisearch
+     (cheap self-hosted) are the natural next steps.
+
+───────────────────────────────────────────────────────────────────────────────
+D3. COST MODEL  (the load-bearing economics)
+───────────────────────────────────────────────────────────────────────────────
+
+   Per interview, target steady state (Groq llama-3.1-70b for question gen
+   + scoring, browser voice + browser STT, in-house cost tracker):
+
+     Step                       Provider     Tokens         Cost
+     ---------------------------------------------------------------
+     Question generation        Groq         ~4k in/1k out  $0.001
+     Per-question ai_response   Groq         ~2k in/0.5k    $0.001 × N
+     End-of-interview scoring   Groq         ~6k in/2k out  $0.003
+     TTS                        Browser      n/a            $0
+     STT                        Browser      n/a            $0
+     Face verification          face-api.js  in-browser     $0
+     Phone detection            COCO-SSD     in-browser     $0
+     ---------------------------------------------------------------
+     TOTAL                                                  ~$0.01 - $0.02
+
+   At 1,000 interviews/month: ~$15 in LLM. Everything else fixed (~$50/mo
+   for Render + Postgres + Vercel Pro). Gross margin at any price ≥ $1/interview
+   is ≥ 95%.
+
+───────────────────────────────────────────────────────────────────────────────
+D4. FAILURE MODES AND HOW WE DEGRADE
+───────────────────────────────────────────────────────────────────────────────
+
+   Failure                            Detection                Degrade to
+   ---------------------------------- ----------------------- ------------------------
+   LLM call returns malformed JSON    json.loads raises       _extract_json (robust)
+                                                              -> _signal_based_fallback
+                                                              scoring (heuristic from
+                                                              transcript word count)
+   LLM provider down                  call_llm raises         status=error in cost log;
+                                                              fallback fires; recruiter
+                                                              sees "[Estimated from
+                                                              transcript signal]" prefix
+   Background task dies               next start-up sees      warm_and_recover() in
+                                      orphaned status         main.py re-queues all
+                                      ='questions_generating' interviews stuck mid-gen
+   Web Speech API unsupported         init returns null       red banner: "use Chrome
+                                                              or Edge"
+   Mic permission denied              SpeechRecognition       red banner in MicStatus
+                                      onerror='not-allowed'   with "Try mic again" CTA
+   Face-API model fails to load       try/catch in            preflight skips face
+                                      enrollFaceOnly          enrollment row; recruiter
+                                                              proctoring won't fire
+                                                              (but interview still runs)
+   Candidate closes tab mid-interview visibilitychange fires  reports cheat_flag;
+                                                              backend interview row
+                                                              stays in_progress (manual
+                                                              cleanup via cron — not yet
+                                                              implemented)
+
+
+================================================================================
+PART E — THE TWO SCHEDULING MODES
+================================================================================
+
+
+   E1. "TAKE IT NOW"   (shipped today)
+   ─────────────────────────────────────────────────────────────────────────
+   Application -> apply endpoint -> success screen with two CTAs:
+     - Start interview now    -> router.push(/interview/<id>)
+     - Copy link · take later -> clipboard + bookmark prompt
+   The interview link works forever (until status -> 'completed').
+   The candidate can leave and come back any time.
+
+   E2. "SCHEDULE FOR LATER"   (designed, not yet built — recommended next)
+   ─────────────────────────────────────────────────────────────────────────
+   On the success screen, add a third option:
+     - Pick a time            -> opens datetime picker
+                              -> writes Interview.scheduled_at
+                              -> sends calendar invite (.ics file or
+                                 Google Calendar API)
+                              -> reminder email 1h before (Resend / SES)
+
+   Recruiter parity:
+     - Same datetime picker on /recruiter/interviews "Schedule" modal
+       (already partially there — currently just creates immediately)
+     - Recruiter can OVERRIDE candidate-chosen time
+
+   Backend changes needed:
+     - Job has `scheduled_at` column already (good)
+     - Add `Job.allow_self_schedule` toggle (default true)
+     - Add cron / scheduled task to fire reminder emails
+     - Block /interviews/start/<id> if scheduled_at > now + 5min
+
+   Why this matters:
+     - LinkedIn-style "apply now, take interview later" is the gold standard
+     - Candidates apply impulsively but interview deliberately
+     - Letting them pick a quiet moment improves the score signal
+     - Reminder email = ~30% reduction in no-show rate (industry benchmark)
+
+
+================================================================================
+APPENDIX — ONE-LINE CHEAT SHEET FOR INTERVIEWS
+================================================================================
+
+  "FastAPI + Next.js 14, Postgres via SQLAlchemy 2, JWT auth, multi-provider
+  LLM abstraction (Ollama dev / Groq prod), in-browser STT + TTS + face-api +
+  COCO-SSD so the per-interview marginal cost is ~$0.01 in LLM. Background
+  scoring via FastAPI BackgroundTasks (Celery + Redis is the next upgrade).
+  Cost tracking writes one ApiCallLog row per LLM call so the Insights page
+  shows the recruiter exactly what each interview cost."
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
