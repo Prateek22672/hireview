@@ -1,17 +1,21 @@
-# Render Blueprint — provisions backend + Postgres + Redis in one click.
+# Render Blueprint — provisions backend + free Postgres in one click.
 # Use: in Render dashboard -> New + -> Blueprint -> point at this repo.
-# https://render.com/docs/blueprint-spec
 #
-# This uses Render's NATIVE Python runtime (not Docker). Faster builds,
-# clearer logs, easier to debug. The Dockerfile in backend/ is kept around
-# in case you want to deploy to a Docker-required platform later.
+# This config is FREE-TIER ONLY — no credit card required.
+# Tradeoffs vs paid:
+#   - Web service sleeps after 15 min of inactivity, ~30s cold start on next visit
+#   - Postgres: free 90 days, then expires (recreate or upgrade)
+#   - No Redis (the app works without it)
+#
+# To upgrade later: change `plan: free` to `plan: starter` on both services,
+# add the redis block back, and you're at $14/mo with no cold starts.
 
 services:
   - type: web
     name: hireview-backend
     runtime: python
     rootDir: backend
-    plan: starter                            # $7/mo — no cold starts
+    plan: free                               # $0/mo
     healthCheckPath: /healthz
     autoDeploy: true
     buildCommand: pip install -r requirements.txt
@@ -26,11 +30,6 @@ services:
       - key: DATABASE_URL
         fromDatabase:
           name: hireview-db
-          property: connectionString
-      - key: REDIS_URL
-        fromService:
-          type: redis
-          name: hireview-redis
           property: connectionString
 
       # ── LLM (Groq Path B) ────────────────────────────────────────────
@@ -48,9 +47,6 @@ services:
         value: whisper-large-v3-turbo
 
       # ── Storage ──────────────────────────────────────────────────────
-      # Default to local disk for the first deploy — works fine for testing.
-      # Switch to "s3" + the R2/S3 keys later if you want persistent uploads
-      # across redeploys.
       - key: STORAGE_DRIVER
         value: local
 
@@ -58,12 +54,7 @@ services:
       - key: ALLOWED_ORIGINS
         sync: false                          # set after Vercel URL is known
 
-  - type: redis
-    name: hireview-redis
-    plan: free
-    ipAllowList: []                          # internal services only
-
 databases:
   - name: hireview-db
-    plan: starter                            # $7/mo
+    plan: free                               # $0/mo, 90-day expiry
     postgresMajorVersion: "16"
