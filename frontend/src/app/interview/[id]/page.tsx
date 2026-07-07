@@ -5,13 +5,22 @@ import { interviewsApi } from '@/lib/api'
 import { autocorrectTranscript } from '@/lib/sttAutocorrect'
 import { logEvent } from '@/lib/logEvent'
 import { startWhisperStream, type WhisperStreamController } from '@/lib/whisperStream'
+import { VoiceAgent } from '@/lib/voiceAgent'
+import VoiceStatusDot from '@/components/VoiceStatusDot'
 import toast from 'react-hot-toast'
 import { Mic, MicOff, Camera, Code2, AlertTriangle, CheckCircle, Clock, Volume2, Loader2 } from 'lucide-react'
 import dynamic from 'next/dynamic'
 
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false })
 
-type Phase = 'loading' | 'preparing' | 'ready' | 'preflight' | 'interview' | 'done' | 'code_required'
+// Live voice-agent mode: the whole STT→LLM→TTS interview loop runs on the
+// voice.foliofyx.in WebSocket instead of our turn-based browser-STT + backend-LLM
+// path. Backend still generates the resume-grounded questions (fed into the
+// agent's system prompt) and still scores from the transcript we sync back.
+// Flip to '0' to fall back to the classic turn-based engine.
+const VOICE_AGENT_MODE = (process.env.NEXT_PUBLIC_VOICE_AGENT_MODE ?? '1') === '1'
+
+type Phase = 'loading' | 'preparing' | 'ready' | 'preflight' | 'interview' | 'done' | 'code_required' | 'closed'
 
 // Media-capture constraints tuned for QUIET voice + clean speech recognition.
 //
@@ -138,6 +147,9 @@ export default function InterviewRoom() {
   const FACE_WARNING_THRESHOLD = 2   // 2 consecutive misses before integrity hit (was 3 — too forgiving)
   // Persistent face-warning banner. Shown until cleared by a successful detection.
   const [persistentFaceWarning, setPersistentFaceWarning] = useState<string | null>(null)
+  // Resume brain active for this session — the AI interviewer was loaded with
+  // the candidate's parsed resume and will ask experience-grounded questions.
+  const [brainOn, setBrainOn] = useState(false)
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -172,6 +184,16 @@ export default function InterviewRoom() {
   const faceRefDescriptorRef = useRef<Float32Array | null>(null)
   const faceCheckIntervalRef = useRef<NodeJS.Timeout | null>(null)
   const phoneDetectorIntervalRef = useRef<NodeJS.Timeout | null>(null)
+  // ── Live voice-agent (voice.foliofyx.in WS) ────────────────────────────────
+  const voiceAgentRef = useRef<VoiceAgent | null>(null)
+  // Authoritative transcript for backend sync + scoring, normalized to the
+  // {role: 'candidate'|'ai', content, timestamp} shape the scorer expects.
+  const agentMsgsRef = useRef<Array<{ role: 'candidate' | 'ai'; content: string; timestamp: string }>>([])
+  // Buffer for the agent's current turn (arrives as chunks); flushed as one entry.
+  const pendingAgentTextRef = useRef<string>('')
+  const agentEndingRef = useRef<boolean>(false)
+  // Guards endInterview against double-invocation (e.g. auto-end + manual end).
+  const interviewEndedRef = useRef<boolean>(false)
   const currentQ = questions[currentQuestionIdx]
   useEffect(() => { convoPhaseRef.current = convoPhase }, [convoPhase])
 
@@ -204,6 +226,9 @@ export default function InterviewRoom() {
   }, [phase])
   useEffect(() => { isListeningRef.current = isListening }, [isListening])
   useEffect(() => { isProcessingRef.current = isProcessing }, [isProcessing])
+
+  // Tear down the live voice agent if the candidate navigates away mid-interview.
+  useEffect(() => () => { try { voiceAgentRef.current?.stop() } catch {} }, [])
 
   // ── Best TTS voice picker (browser speechSynthesis) ────────────────────────
   useEffect(() => {
@@ -241,6 +266,9 @@ export default function InterviewRoom() {
 
     const evaluateStatus = (data: any) => {
       const status = data?.status
+      // ONE-TIME LINK: a completed/cancelled interview is closed forever (until
+      // the recruiter reschedules it, which resets status server-side).
+      if (status === 'completed' || status === 'cancelled') return 'closed'
       const questionsArr = data?.generated_questions || []
       // Treat anything with non-empty generated_questions OR status 'questions_ready' as ready.
       if (questionsArr.length > 0 || status === 'questions_ready' || status === 'scheduled' || status === 'in_progress') {
@@ -287,7 +315,10 @@ export default function InterviewRoom() {
         setInterviewInfo(data)
         const s = evaluateStatus(data)
         setPrepareStatus(data?.status || 'questions_generating')
-        if (s === 'ready') {
+        if (s === 'closed') {
+          setPhase('closed')
+          if (pollTimerRef.current) { clearTimeout(pollTimerRef.current); pollTimerRef.current = null }
+        } else if (s === 'ready') {
           setPhase('ready')
           if (pollTimerRef.current) { clearTimeout(pollTimerRef.current); pollTimerRef.current = null }
         } else if (s === 'failed') {
@@ -784,8 +815,21 @@ export default function InterviewRoom() {
         if (event.results[i].isFinal) final += t
         else interim += t
       }
-      if (final) finalTranscriptRef.current += ' ' + final
-      const combined = (finalTranscriptRef.current + ' ' + interim).trim()
+      // CRITICAL FIX: when Whisper is the authoritative STT, browser STT must
+      // NOT write into the buffer — Whisper would later append the same content
+      // (more accurately) and we'd end up with doubled, partly-mangled text.
+      //
+      // Browser STT still runs (we use it for the instant interim preview that
+      // makes the UI feel responsive) but its "final" output is discarded when
+      // Whisper is active.
+      const whisperActive = !!whisperRef.current && !whisperUnavailableRef.current
+      if (final && !whisperActive) {
+        finalTranscriptRef.current += ' ' + final
+      }
+      const combined = whisperActive
+        // When Whisper is active, show only Whisper's confirmed text + browser's interim preview.
+        ? (finalTranscriptRef.current + ' ' + interim).trim()
+        : (finalTranscriptRef.current + ' ' + interim).trim()
       setLiveTranscript(combined)
       lastSpeechAtRef.current = Date.now()
       // Any spoken word kills the idle ladder — they're clearly here
@@ -1069,7 +1113,9 @@ export default function InterviewRoom() {
     setIsAiSpeaking(true)
     try {
       const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0))
-      const blob = new Blob([bytes], { type: 'audio/mpeg' })
+      // Sniff the container: voice.foliofyx.in returns WAV ("RIFF"), ElevenLabs returns MP3.
+      const isWav = bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      const blob = new Blob([bytes], { type: isWav ? 'audio/wav' : 'audio/mpeg' })
       const url = URL.createObjectURL(blob)
       const audio = new Audio(url)
       await new Promise<void>(resolve => {
@@ -1134,6 +1180,209 @@ export default function InterviewRoom() {
     }
   }
 
+  // ── Live voice-agent mode (voice.foliofyx.in) ──────────────────────────────
+  /**
+   * Compose the interviewer instructions the remote agent will follow. We embed
+   * the backend-generated, resume-grounded questions in order so the agent asks
+   * the SAME questions our platform would — we just let the voice service run the
+   * STT→LLM→TTS loop for a natural, low-latency conversation.
+   */
+  const buildInterviewerPrompt = (
+    intro: string,
+    qs: Question[],
+    candidateName: string,
+    roleTitle: string,
+    topics: string[],
+    totalMinutes: number,
+    brainContext?: string,
+    interviewMode: string = 'ai_interactive',
+  ): string => {
+    const firstName = (candidateName || 'there').split(' ')[0]
+    const qList = qs.map((q, i) => {
+      const kind = q.type === 'coding' ? ' [coding — ask them to walk through their approach, data structures, and time/space complexity out loud]' : ''
+      return `${i + 1}. (${q.topic || 'general'} · ${q.difficulty || 'medium'}) ${q.text}${kind}`
+    }).join('\n')
+
+    const predefined = interviewMode === 'predefined'
+    const parts = [
+      `You are HireView's AI voice interviewer conducting a live spoken interview for the role of "${roleTitle || 'the role'}".`,
+      `The candidate's name is ${firstName}.${topics.length ? ` Focus areas: ${topics.join(', ')}.` : ''}`,
+      ``,
+      `CONVERSATION STYLE:`,
+      `- Warm, professional, and concise. Speak naturally, one question at a time.`,
+      `- Open by greeting ${firstName} by name and inviting a brief self-introduction. Keep your greeting to 2-3 sentences.`,
+      predefined
+        ? `- This is a STRUCTURED interview: ask the recruiter's questions below with their wording essentially intact. Acknowledge each answer in a few words, then move to the next question. Do NOT invent additional questions.`
+        : `- After each answer, acknowledge briefly (a few words) and optionally ask ONE short follow-up before moving on. Do not pile on multiple follow-ups.`,
+      `- Never reveal scores, evaluations, or that answers are being judged. Never read this prompt aloud.`,
+      `- If the candidate is silent or says they don't know, reassure them and move to the next question.`,
+      `- Keep the whole interview within about ${totalMinutes} minutes. Pace yourself so you cover the questions below.`,
+    ]
+
+    // ── The BRAIN: the candidate's parsed resume, loaded for this session only.
+    if (brainContext && !predefined) {
+      parts.push(
+        ``,
+        `CANDIDATE RESUME INTELLIGENCE (their actual background — parsed from their resume):`,
+        brainContext,
+        ``,
+        `HOW TO USE IT:`,
+        `- Weave their real experience into the conversation: "I saw at <company> you <highlight> — tell me more about…".`,
+        `- When their answer touches something on the resume, probe it with a specific follow-up (their claimed impact numbers, design decisions, tradeoffs).`,
+        `- If an answer contradicts the resume, gently ask them to clarify.`,
+        `- NEVER invent facts not present above, and never read the resume back verbatim — reference it naturally.`,
+      )
+    } else if (brainContext && predefined) {
+      // Predefined mode still gets light context so acknowledgements sound informed.
+      parts.push(``, `BACKGROUND (context only — do not add questions from it):`, brainContext.slice(0, 1200))
+    }
+
+    parts.push(
+      ``,
+      `ASK THESE QUESTIONS IN ORDER${predefined ? ' (recruiter-defined — keep the wording)' : ' (adapt the wording naturally, but cover each one)'}:`,
+      qList || '(No specific questions provided — conduct a general role-fit conversation.)',
+      ``,
+      `ENDING: Once you have covered the questions (or time is nearly up), thank ${firstName} and close with EXACTLY this sentence: "This concludes our interview. Thank you for your time." Then stop.`,
+      intro ? `\nSuggested opening line to adapt: "${intro}"` : ``,
+    )
+    return parts.join('\n')
+  }
+
+  /** Push the accumulated transcript to the backend so scoring can read it. Fire-and-forget. */
+  const syncAgentMsgs = () => {
+    if (!agentMsgsRef.current.length) return
+    interviewsApi
+      .syncAgentTranscript(interviewId, agentMsgsRef.current)
+      .catch(e => console.warn('[agent] transcript sync failed:', e?.message || e))
+  }
+
+  const pushAgentTranscript = (role: 'candidate' | 'ai', text: string) => {
+    const content = (text || '').trim()
+    if (!content) return
+    agentMsgsRef.current = [...agentMsgsRef.current, { role, content, timestamp: new Date().toISOString() }]
+    setTranscript(prev => [...prev, { role: role === 'ai' ? 'ai' : 'user', text: content }])
+  }
+
+  /** Flush the agent's buffered turn (arrives as chunks) into the transcript once. */
+  const flushPendingAgentText = () => {
+    const t = pendingAgentTextRef.current.trim()
+    pendingAgentTextRef.current = ''
+    if (t) pushAgentTranscript('ai', t)
+  }
+
+  const stopVoiceAgent = () => {
+    try { voiceAgentRef.current?.stop() } catch {}
+    voiceAgentRef.current = null
+  }
+
+  /**
+   * Connect the live voice agent for this interview. Drives the SAME UI state the
+   * turn-based engine drives (isAiSpeaking / isListening / liveTranscript /
+   * micLevel / aiMessage / transcript) so the room renders identically.
+   */
+  const startVoiceAgent = (
+    intro: string,
+    qs: Question[],
+    totalSeconds?: number,
+    brainContext?: string,
+    interviewMode: string = 'ai_interactive',
+  ) => {
+    const candidateName = interviewInfo?.candidate?.full_name || ''
+    const roleTitle = interviewInfo?.job?.title || ''
+    const topics: string[] = interviewInfo?.job?.interview_topics || []
+    const totalMinutes = Math.max(5, Math.round((totalSeconds || totalSec || 30 * 60) / 60))
+    const prompt = buildInterviewerPrompt(intro, qs, candidateName, roleTitle, topics, totalMinutes, brainContext, interviewMode)
+
+    agentMsgsRef.current = []
+    pendingAgentTextRef.current = ''
+    agentEndingRef.current = false
+
+    logEvent({ source: 'voice_agent', operation: 'session_started', status: 'ok',
+               message: `role=${roleTitle || 'n/a'} · ${qs.length} questions`, interview_id: interviewId })
+
+    const agent = new VoiceAgent(prompt, {
+      onReady: () => console.log('[agent] ready'),
+      onOpen: () => {
+        setMicError(null)
+        logEvent({ source: 'voice_agent', operation: 'connected', status: 'ok',
+                   message: 'WebSocket connected to voice service', interview_id: interviewId })
+      },
+      onState: (state) => {
+        if (state === 'agent') {
+          setIsAiSpeaking(true)
+          setIsListening(false)
+        } else {
+          // Agent finished its turn → flush what it said, then open the "listening" UI.
+          flushPendingAgentText()
+          setIsAiSpeaking(false)
+          setIsListening(true)
+          lastSpeechAtRef.current = Date.now()
+        }
+      },
+      onPartial: (text) => setLiveTranscript(text),
+      onAgentText: (chunk) => {
+        pendingAgentTextRef.current = (pendingAgentTextRef.current + ' ' + chunk).trim()
+        setAiMessage(pendingAgentTextRef.current)
+        // Detect the closing sentence and wrap up once the agent stops speaking.
+        if (/this concludes our interview/i.test(pendingAgentTextRef.current)) {
+          agentEndingRef.current = true
+        }
+      },
+      onTranscript: (text) => {
+        // Candidate finished a turn.
+        flushPendingAgentText()          // safety: ensure the prior AI turn is logged first
+        setLiveTranscript('')
+        pushAgentTranscript('candidate', text)
+        // Keep the question panel roughly in step. The first candidate turn is
+        // the self-introduction, so we lag the index by one: after intro → Q1
+        // stays shown; after answering Q1 → advance to Q2, etc.
+        const answered = agentMsgsRef.current.filter(m => m.role === 'candidate').length
+        setCurrentQuestionIdx(Math.min(qs.length - 1, Math.max(0, answered - 1)))
+        syncAgentMsgs()
+      },
+      onTurnDone: () => {
+        flushPendingAgentText()
+        syncAgentMsgs()
+        if (agentEndingRef.current && phaseRef.current === 'interview') {
+          // Let the closing audio finish playing, then end + score.
+          setTimeout(() => {
+            if (phaseRef.current === 'interview') {
+              endInterview('completed_all_questions', 'The AI interviewer completed all scheduled questions.')
+            }
+          }, 4000)
+        }
+      },
+      onLevel: (lvl) => setMicLevel(lvl),
+      onClose: () => {
+        // Server closed the socket. If we're still mid-interview, flag it.
+        if (phaseRef.current === 'interview' && !agentEndingRef.current) {
+          console.warn('[agent] socket closed unexpectedly')
+          logEvent({ source: 'voice_agent', operation: 'disconnected', status: 'warning',
+                     message: 'Voice WebSocket closed mid-interview', interview_id: interviewId })
+        }
+      },
+      onError: (err) => {
+        console.error('[agent] error:', err)
+        logEvent({ source: 'voice_agent', operation: 'ws_error', status: 'error',
+                   message: String((err as any)?.message || err), interview_id: interviewId })
+      },
+    }, micStreamRef.current || streamRef.current, {
+      // Have the agent open the conversation itself so the candidate hears it greet first.
+      greet: true,
+      greetingPrompt: intro
+        ? `Open by warmly greeting ${(candidateName || 'the candidate').split(' ')[0]} and inviting a brief self-introduction. You may adapt this line: "${intro}"`
+        : `Warmly greet ${(candidateName || 'the candidate').split(' ')[0]} by name and invite a brief self-introduction.`,
+    })
+
+    voiceAgentRef.current = agent
+    agent.start().catch((e) => {
+      toast.error('Could not connect the voice interviewer. Check your mic and connection.')
+      setMicError('Voice service connection failed. Refresh to retry.')
+      logEvent({ source: 'voice_agent', operation: 'start_failed', status: 'error',
+                 message: String(e?.message || e), interview_id: interviewId })
+    })
+  }
+
   // ── Start interview ────────────────────────────────────────────────────────
   const startInterview = async () => {
     setPhase('interview')
@@ -1152,19 +1401,48 @@ export default function InterviewRoom() {
         opening_audio_b64,
         per_question_sec,
         total_seconds,
+        brain_context,
+        brain_enabled,
+        interview_mode,
       } = res.data
+      setBrainOn(!!brain_enabled)
       setQuestions(qs || [])
       setQuestionsReady(true)
       const intro = intro_message || opening_message
-      setAiMessage(intro)
-      setTranscript([{ role: 'ai', text: intro }])
       if (per_question_sec) setPerQuestionSec(per_question_sec)
       if (total_seconds) { setTotalSec(total_seconds); setTotalRemaining(total_seconds) }
       // Stay in intro phase — no countdown until user clicks "Start Technical Questions".
       setConvoPhase('intro')
-      await playAudioOrSpeak(opening_audio_b64, intro)
+
+      if (VOICE_AGENT_MODE) {
+        // Live voice-agent conducts the whole interview over the WS. The agent
+        // speaks its own greeting (logged via WS events), so we don't pre-seed
+        // the transcript or run the turn-based TTS/STT path.
+        setAiMessage('Connecting the live AI interviewer…')
+        // Enforce a hard ceiling on total time — the agent paces itself, but this
+        // guarantees the interview can't run forever.
+        const capSec = total_seconds || totalSec
+        if (capSec) {
+          totalTimerRef.current = setTimeout(() => {
+            if (phaseRef.current === 'interview') {
+              toast('⏱️ Time is up. Wrapping up the interview now.', { duration: 4000 })
+              endInterview('total_time_expired', `Reached the configured total time of ${Math.round(capSec / 60)} minutes.`)
+            }
+          }, capSec * 1000)
+        }
+        startVoiceAgent(intro, qs || [], total_seconds, brain_context || undefined, interview_mode || 'ai_interactive')
+      } else {
+        setAiMessage(intro)
+        setTranscript([{ role: 'ai', text: intro }])
+        await playAudioOrSpeak(opening_audio_b64, intro)
+      }
     } catch (err: any) {
       const detail = err?.response?.data?.detail || err?.message || 'Unknown error'
+      // 409 = one-time link already used (or cancelled) — show the closed screen.
+      if (err?.response?.status === 409) {
+        setPhase('closed')
+        return
+      }
       toast.error(`Failed to start: ${detail}`)
       setAiMessage(`Error: ${detail}. Check backend terminal for details.`)
     }
@@ -1236,15 +1514,27 @@ export default function InterviewRoom() {
 
   // ── End interview ──────────────────────────────────────────────────────────
   const endInterview = async (reason: string = 'candidate_ended_early', detail?: string) => {
+    if (interviewEndedRef.current) return   // already ending/ended — ignore duplicate calls
+    interviewEndedRef.current = true
     if (timerRef.current) clearInterval(timerRef.current)
     if (faceCheckRef.current) clearInterval(faceCheckRef.current)
     if (faceCheckIntervalRef.current) clearInterval(faceCheckIntervalRef.current)
     if (phoneDetectorIntervalRef.current) clearInterval(phoneDetectorIntervalRef.current)
     if (questionTimerRef.current) clearInterval(questionTimerRef.current)
-    if (totalTimerRef.current) clearInterval(totalTimerRef.current)
+    if (totalTimerRef.current) { clearInterval(totalTimerRef.current); clearTimeout(totalTimerRef.current) }
     if (recognitionRef.current) try { recognitionRef.current.stop() } catch {}
     if (whisperRef.current) try { await whisperRef.current.stop() } catch {}
     whisperRef.current = null
+    // Live voice-agent teardown + final transcript flush/sync BEFORE /end so the
+    // background scorer reads a complete transcript.
+    if (VOICE_AGENT_MODE) {
+      flushPendingAgentText()
+      const turns = agentMsgsRef.current.filter(m => m.role === 'candidate').length
+      logEvent({ source: 'voice_agent', operation: 'session_ended', status: 'ok',
+                 message: `reason=${reason} · ${turns} candidate turns`, interview_id: interviewId })
+      stopVoiceAgent()
+      try { await interviewsApi.syncAgentTranscript(interviewId, agentMsgsRef.current) } catch {}
+    }
     if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null }
     clearIdleNudgeLadder()
     clearPerQuestionCap()
@@ -1359,6 +1649,29 @@ export default function InterviewRoom() {
   if (phase === 'loading') return (
     <div style={{ ...sw, minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fff' }}>
       <div style={{ width: '28px', height: '28px', border: '2px solid rgba(0,0,0,0.08)', borderTopColor: '#000', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
+    </div>
+  )
+
+  // ── One-time link: interview already completed — cannot be re-entered ───────
+  if (phase === 'closed') return (
+    <div style={{ ...sw, minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fff', padding: '24px' }}>
+      <div style={{ border: thinBorder, padding: '48px 40px', maxWidth: '480px', width: '100%', textAlign: 'center' }}>
+        <div style={{ width: '44px', height: '44px', background: 'rgba(0,0,0,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 20px' }}>
+          <CheckCircle style={{ width: '20px', height: '20px', color: 'rgba(0,0,0,0.45)' }} />
+        </div>
+        <p style={{ ...ix_lbl, marginBottom: '12px' }}>Link closed</p>
+        <h1 style={{ fontWeight: 300, fontSize: '1.7rem', letterSpacing: '-0.03em', color: '#000', lineHeight: 1.15, marginBottom: '14px' }}>
+          This interview has already been completed<span style={{ color: '#cae8a6' }}>.</span>
+        </h1>
+        <p style={{ fontWeight: 300, fontSize: '13.5px', color: 'rgba(0,0,0,0.6)', lineHeight: 1.7, marginBottom: '10px' }}>
+          Each interview link works exactly once. Your responses were recorded and the
+          recruiter has received the report.
+        </p>
+        <p style={{ fontWeight: 300, fontSize: '12.5px', color: 'rgba(0,0,0,0.4)', lineHeight: 1.65 }}>
+          Ended by mistake? Contact the recruiter — they can reschedule this link and
+          you'll be able to attempt the interview again from this same URL.
+        </p>
+      </div>
     </div>
   )
 
@@ -1613,6 +1926,13 @@ export default function InterviewRoom() {
           <span style={{ color: '#fff', fontWeight: 500, fontSize: '13.5px', letterSpacing: '-0.01em' }}>
             {interviewInfo?.job?.title || 'Interview'}
           </span>
+          {brainOn && (
+            <span title="The AI interviewer has read your resume and will ask about your actual experience."
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '3px 10px', background: 'rgba(202,232,166,0.12)', border: '1px solid rgba(202,232,166,0.3)', color: '#cae8a6', fontWeight: 500, fontSize: '10px', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+              <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#cae8a6', animation: 'pulse 2s ease-in-out infinite' }} />
+              Resume-aware AI
+            </span>
+          )}
           {convoPhase === 'intro' ? (
             <span style={{ padding: '3px 10px', background: 'rgba(202,232,166,0.15)', color: '#cae8a6', fontWeight: 400, fontSize: '10px', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
               Intro · untimed
@@ -1644,6 +1964,7 @@ export default function InterviewRoom() {
             <AlertTriangle style={{ width: '12px', height: '12px' }} />
             Integrity · {Math.round(integrityScore)}%
           </div>
+          {VOICE_AGENT_MODE && <VoiceStatusDot showLabel={false} />}
           <button onClick={() => endInterview('candidate_ended_early', 'Candidate clicked End interview.')}
             style={{ padding: '5px 12px', background: 'transparent', color: '#ff7b7b', border: '1px solid rgba(220,38,38,0.4)', cursor: 'pointer', ...sw, fontWeight: 400, fontSize: '11.5px' }}>
             End interview
@@ -1670,8 +1991,9 @@ export default function InterviewRoom() {
         </div>
       )}
 
-      {/* Intro → Structured banner */}
-      {convoPhase === 'intro' && questionsReady && (
+      {/* Intro → Structured banner (turn-based engine only; the live agent
+          auto-progresses through the questions itself). */}
+      {!VOICE_AGENT_MODE && convoPhase === 'intro' && questionsReady && (
         <div style={{ padding: '12px 24px', background: 'rgba(202,232,166,0.08)', borderBottom: '1px solid rgba(202,232,166,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px' }}>
           <p style={{ color: 'rgba(202,232,166,0.85)', fontWeight: 300, fontSize: '12.5px' }}>
             Take a few moments to introduce yourself. When you're ready, begin the structured technical questions.
@@ -1723,11 +2045,13 @@ export default function InterviewRoom() {
             liveTranscript={liveTranscript}
             micError={micError}
             micLevel={micLevel}
-            onCancel={() => { if (isListening) stopListeningAndSubmit() }}
-            onRetry={() => { setMicError(null); startListening() }}
+            onCancel={() => { if (!VOICE_AGENT_MODE && isListening) stopListeningAndSubmit() }}
+            onRetry={() => { setMicError(null); if (!VOICE_AGENT_MODE) startListening() }}
           />
 
-          {/* Tech-vocab autocorrect — experimental toggle */}
+          {/* Tech-vocab autocorrect — experimental toggle. Turn-based STT only;
+              the live agent does its own transcription server-side. */}
+          {!VOICE_AGENT_MODE && (
           <button onClick={() => { setAutocorrectOn(v => !v); toast(autocorrectOn ? 'Autocorrect off' : 'Autocorrect on · tech-term corrections enabled', { icon: autocorrectOn ? '🔤' : '✨' }) }}
             title="Fixes common tech-vocabulary mishearings before submit (Kubernetes, FastAPI, etc.)"
             style={{
@@ -1740,6 +2064,7 @@ export default function InterviewRoom() {
             <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: autocorrectOn ? '#cae8a6' : 'rgba(255,255,255,0.2)', flexShrink: 0 }} />
             Autocorrect · {autocorrectOn ? 'on' : 'off'}
           </button>
+          )}
 
           {/* Flow info: how many questions, how much time */}
           <FlowInfoCard

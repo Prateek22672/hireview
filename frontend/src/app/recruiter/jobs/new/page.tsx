@@ -40,6 +40,8 @@ const schema = z.object({
   ai_avatar_style: z.enum(['orb', 'none', 'face_male', 'face_female']),
   enable_phone_detection: z.boolean(),
   is_publicly_listed: z.boolean(),
+  interview_mode: z.enum(['ai_interactive', 'predefined']),
+  enable_resume_brain: z.boolean(),
 })
 
 type FormData = z.infer<typeof schema>
@@ -84,6 +86,7 @@ export default function NewJobPage() {
       per_question_seconds: 300, idle_nudge_seconds: 90, idle_skip_seconds: 300,
       ai_avatar_style: 'orb', enable_phone_detection: false,
       is_publicly_listed: true,
+      interview_mode: 'ai_interactive', enable_resume_brain: true,
     },
   })
 
@@ -105,6 +108,8 @@ export default function NewJobPage() {
   const avatarStyle   = watch('ai_avatar_style')
   const phoneDetect   = watch('enable_phone_detection')
   const publicListed  = watch('is_publicly_listed')
+  const interviewMode = watch('interview_mode')
+  const resumeBrain   = watch('enable_resume_brain')
 
   const addTopic = (t: string) => {
     if (t && !topics.includes(t)) setValue('interview_topics', [...topics, t], { shouldValidate: true })
@@ -291,6 +296,70 @@ export default function NewJobPage() {
                         </p>
                       </Field>
                     </div>
+                  </div>
+
+                  {/* ── Interview mode ─────────────────────────────────────── */}
+                  <div style={{ borderTop: thinBorder, paddingTop: '20px' }}>
+                    <p style={{ ...lbl, marginBottom: '10px' }}>Interview mode</p>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                      {([
+                        {
+                          value: 'ai_interactive',
+                          title: 'Interactive AI interview',
+                          badge: 'Recommended',
+                          desc: 'The AI holds a natural conversation — it asks the generated questions, probes answers with follow-ups, and (with the resume brain on) digs into the candidate\'s actual projects and impact claims.',
+                        },
+                        {
+                          value: 'predefined',
+                          title: 'Pre-defined questions only',
+                          badge: null,
+                          desc: 'The AI asks exactly your custom questions, in order, with the wording preserved. No generated questions, no improvised follow-ups. Add your questions in the Review step.',
+                        },
+                      ] as const).map(m => {
+                        const active = interviewMode === m.value
+                        return (
+                          <button key={m.value} type="button" onClick={() => setValue('interview_mode', m.value)}
+                            style={{
+                              textAlign: 'left', padding: '16px', cursor: 'pointer',
+                              background: active ? 'rgba(202,232,166,0.12)' : '#fff',
+                              border: active ? '1px solid rgba(61,107,34,0.45)' : thinBorder,
+                              fontFamily: "'Switzer', 'Inter', sans-serif",
+                            }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                              <span style={{ width: '12px', height: '12px', borderRadius: '50%', border: active ? '4px solid #3d6b22' : '1px solid rgba(0,0,0,0.25)', flexShrink: 0 }} />
+                              <span style={{ fontWeight: 400, fontSize: '13px', color: '#000' }}>{m.title}</span>
+                              {m.badge && <span style={{ fontSize: '9px', fontWeight: 500, letterSpacing: '0.06em', textTransform: 'uppercase', padding: '2px 7px', background: '#cae8a6', color: '#1f3d0f' }}>{m.badge}</span>}
+                            </div>
+                            <p style={{ fontWeight: 300, fontSize: '11.5px', color: 'rgba(0,0,0,0.55)', lineHeight: 1.6 }}>{m.desc}</p>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* ── Resume brain ───────────────────────────────────────── */}
+                  <div style={{
+                    borderTop: thinBorder, paddingTop: '20px',
+                    opacity: interviewMode === 'predefined' ? 0.55 : 1,
+                  }}>
+                    <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', cursor: 'pointer' }}>
+                      <input {...register('enable_resume_brain')} type="checkbox"
+                        style={{ width: '15px', height: '15px', accentColor: '#3d6b22', marginTop: '2px' }} />
+                      <span>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span style={{ fontWeight: 400, fontSize: '13.5px', color: '#000' }}>Resume brain</span>
+                          <span style={{ fontSize: '9px', fontWeight: 500, letterSpacing: '0.06em', textTransform: 'uppercase', padding: '2px 7px', background: 'rgba(202,232,166,0.35)', color: '#3d6b22', border: '1px solid rgba(61,107,34,0.2)' }}>
+                            Resume intelligence
+                          </span>
+                        </span>
+                        <span style={{ display: 'block', fontWeight: 300, fontSize: '11.5px', color: 'rgba(0,0,0,0.55)', lineHeight: 1.65, marginTop: '4px', maxWidth: '560px' }}>
+                          Before the interview starts, the AI is loaded with the candidate's parsed resume — their roles,
+                          projects, tech stack and claimed impact — in a temporary session-only memory. It then asks
+                          questions grounded in their actual work ("At Razorpay you cut p99 latency 40% — how?").
+                          {interviewMode === 'predefined' && ' In pre-defined mode this only informs acknowledgements; your questions stay untouched.'}
+                        </span>
+                      </span>
+                    </label>
                   </div>
 
                   <div style={{ borderTop: thinBorder, paddingTop: '20px', display: 'flex', gap: '28px', flexWrap: 'wrap' }}>

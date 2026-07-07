@@ -233,9 +233,60 @@ def transcribe_audio(audio_bytes: bytes, audio_format: str = "webm") -> str:
         return ""
 
 
-# ── TTS: ElevenLabs ───────────────────────────────────────────────────────────
+# ── TTS: Voice AI (voice.foliofyx.in) → ElevenLabs → browser ─────────────────
+async def _voice_ai_tts(text: str) -> Optional[bytes]:
+    """Natural neural TTS via voice.foliofyx.in. Returns WAV bytes (or None)."""
+    if not settings.VOICE_API_KEY:
+        return None
+    import time as _t
+    from app.services.cost_tracker import track
+
+    start = _t.time()
+    url = f"{settings.VOICE_BASE_URL.rstrip('/')}/v1/tts"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {settings.VOICE_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={"text": text, "voice": settings.VOICE_TTS_VOICE},
+            )
+    except Exception as e:
+        print(f"Voice AI TTS network error: {e}")
+        return None
+
+    duration_ms = int((_t.time() - start) * 1000)
+    if resp.status_code == 200 and resp.content:
+        try:
+            track(provider="voice_ai", model=settings.VOICE_TTS_VOICE, operation="tts",
+                  output_tokens=len(text) // 4, duration_ms=duration_ms, status="ok")
+        except Exception:
+            pass
+        return resp.content
+    print(f"Voice AI TTS error: {resp.status_code} {resp.text[:200]}")
+    try:
+        track(provider="voice_ai", model=settings.VOICE_TTS_VOICE, operation="tts",
+              duration_ms=duration_ms, status="error",
+              error_message=f"{resp.status_code} {resp.text[:300]}")
+    except Exception:
+        pass
+    return None
+
+
 async def text_to_speech(text: str) -> Optional[bytes]:
-    """Convert text to speech using ElevenLabs."""
+    """Convert text to speech. Provider order: voice.foliofyx.in neural TTS →
+    ElevenLabs → None (frontend then falls back to browser speechSynthesis)."""
+    if not text:
+        return None
+
+    # Preferred: Voice AI neural TTS (WAV)
+    audio = await _voice_ai_tts(text)
+    if audio:
+        return audio
+
+    # Fallback: ElevenLabs (MP3)
     if not settings.ELEVENLABS_API_KEY:
         return None
 
@@ -283,6 +334,12 @@ async def call_llm(
     from app.services.cost_tracker import track, estimate_tokens
 
     provider = settings.LLM_PROVIDER
+    # Graceful degradation: LLM_PROVIDER=groq with no key yet (e.g. .env prepared,
+    # key not pasted) falls back to local Ollama instead of hard-failing every call.
+    if provider == "groq" and not settings.GROQ_API_KEY:
+        print("[llm] LLM_PROVIDER=groq but GROQ_API_KEY is empty — falling back to ollama. "
+              "Paste your key in backend/.env to activate Groq.")
+        provider = "ollama"
     model_map = {
         "ollama":    settings.OLLAMA_MODEL,
         "groq":      settings.GROQ_MODEL,
@@ -351,25 +408,40 @@ async def _call_groq(messages: List[Dict], system: str, temperature: float) -> s
         return resp.json()["choices"][0]["message"]["content"]
 
 
+# Local Ollama on CPU cannot serve requests in parallel — concurrent calls just
+# queue inside Ollama and blow each other's timeouts (bulk imports fire several
+# background LLM jobs at once). Serialize them here. Cloud providers are untouched.
+_ollama_lock = None
+
+
+def _get_ollama_lock():
+    global _ollama_lock
+    if _ollama_lock is None:
+        import asyncio
+        _ollama_lock = asyncio.Lock()
+    return _ollama_lock
+
+
 async def _call_ollama(messages: List[Dict], system: str, temperature: float) -> str:
     full_messages = []
     if system:
         full_messages.append({"role": "system", "content": system})
     full_messages.extend(messages)
 
-    # First call after server start has to load the model into memory — can take minutes on CPU.
-    async with httpx.AsyncClient(timeout=600) as client:
-        resp = await client.post(
-            f"{settings.OLLAMA_BASE_URL}/api/chat",
-            json={
-                "model": settings.OLLAMA_MODEL,
-                "messages": full_messages,
-                "options": {"temperature": temperature},
-                "stream": False,
-            },
-        )
-        data = resp.json()
-        return data["message"]["content"]
+    async with _get_ollama_lock():
+        # First call after server start has to load the model into memory — can take minutes on CPU.
+        async with httpx.AsyncClient(timeout=600) as client:
+            resp = await client.post(
+                f"{settings.OLLAMA_BASE_URL}/api/chat",
+                json={
+                    "model": settings.OLLAMA_MODEL,
+                    "messages": full_messages,
+                    "options": {"temperature": temperature},
+                    "stream": False,
+                },
+            )
+            data = resp.json()
+            return data["message"]["content"]
 
 
 async def _call_anthropic(messages: List[Dict], system: str, temperature: float) -> str:
@@ -412,11 +484,25 @@ async def generate_interview_questions(
     coding_languages: List[str],
     custom_questions: List[str],
     resume_text: Optional[str] = None,
+    resume_brain: Optional[str] = None,
 ) -> List[Dict]:
-    """Generate interview questions tailored to job and candidate."""
+    """Generate interview questions tailored to job and candidate.
+
+    resume_brain (preferred) is the structured RAG context — profile card +
+    section-aware chunks. When present it replaces the raw resume_text slice and
+    the LLM is required to ground questions in SPECIFIC roles/projects from it.
+    """
 
     resume_section = ""
-    if resume_text:
+    if resume_brain:
+        resume_section = (
+            f"\n\nCANDIDATE RESUME INTELLIGENCE (parsed + verified):\n{resume_brain[:3500]}\n\n"
+            f"REQUIREMENT: at least 3 questions MUST reference a SPECIFIC company, project, "
+            f"or achievement above by name (e.g. 'At <company> you <highlight> — walk me "
+            f"through…'). Probe the candidate's claimed impact numbers. Set topic to the "
+            f"relevant tech area, not 'resume'."
+        )
+    elif resume_text:
         resume_section = f"\n\nCandidate Resume:\n{resume_text[:2000]}\n\nInclude 2-3 questions specifically based on their resume experience."
 
     system = """You are an expert technical interviewer. Generate interview questions as a JSON array.

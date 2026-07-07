@@ -52,7 +52,13 @@ class Settings(BaseSettings):
     # Anthropic (premium tier)
     ANTHROPIC_API_KEY: str = ""
 
-    # ElevenLabs (parked — browser TTS is primary)
+    # Voice AI (voice.foliofyx.in) — natural neural TTS. Preferred provider for
+    # turn-based-mode TTS. The live voice-agent WS runs client-side and needs no key.
+    VOICE_API_KEY: str = ""                       # vk_... — keep server-side
+    VOICE_BASE_URL: str = "https://voice.foliofyx.in"
+    VOICE_TTS_VOICE: str = "af_heart"             # default voice; ids from GET /v1/tts/catalog
+
+    # ElevenLabs (secondary TTS fallback)
     ELEVENLABS_API_KEY: str = ""
     ELEVENLABS_VOICE_ID: str = "21m00Tcm4TlvDq8ikWAM"
 

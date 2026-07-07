@@ -17,6 +17,7 @@ def _ensure_columns():
     insp = inspect(engine)
     is_pg = settings.is_postgres
     bool_ddl = "BOOLEAN DEFAULT TRUE" if is_pg else "BOOLEAN DEFAULT 1"
+    json_ddl = "JSONB" if is_pg else "TEXT"
     additions = [
         ("jobs", "integrity_threshold", "INTEGER DEFAULT 50"),
         ("jobs", "enable_auto_terminate", bool_ddl),
@@ -33,6 +34,15 @@ def _ensure_columns():
         ("interviews", "end_reason", "VARCHAR"),
         ("interviews", "end_reason_detail", "TEXT"),
         ("interviews", "access_code", "VARCHAR(8)"),
+        # RAG / interview brain / JD matching
+        ("jobs", "interview_mode", "VARCHAR DEFAULT 'ai_interactive'"),
+        ("jobs", "enable_resume_brain", bool_ddl),
+        ("candidates", "resume_profile", json_ddl),
+        ("candidates", "resume_chunks", json_ddl),
+        ("candidates", "rag_status", "VARCHAR DEFAULT 'none'"),
+        ("candidates", "rag_updated_at", "TIMESTAMP" if is_pg else "DATETIME"),
+        ("interviews", "jd_match_score", "FLOAT"),
+        ("interviews", "jd_match", json_ddl),
     ]
     with engine.begin() as conn:
         for table, col, ddl in additions:
@@ -71,6 +81,52 @@ def _backfill_access_codes():
 
 
 _backfill_access_codes()
+
+
+def _seed_demo_users():
+    """
+    Auto-create demo accounts on first boot so the credentials advertised on
+    the home page actually work. Idempotent — does nothing if the users already
+    exist. Safe to ship: passwords are bcrypt-hashed, demo accounts are just
+    a sandbox for evaluators.
+    """
+    from app.models.models import User, Company, UserRole
+    from app.core.auth import get_password_hash
+    from app.core.database import SessionLocal
+    db = SessionLocal()
+    try:
+        existing = db.query(User).filter(User.email == "recruiter@demo.com").first()
+        if existing:
+            return
+        company = db.query(Company).filter(Company.name == "Demo Co").first()
+        if not company:
+            company = Company(name="Demo Co", domain="demo.com")
+            db.add(company)
+            db.flush()
+        db.add(User(
+            email="recruiter@demo.com",
+            hashed_password=get_password_hash("password123"),
+            full_name="Demo Recruiter",
+            role=UserRole.recruiter,
+            is_active=True,
+            company_id=company.id,
+        ))
+        db.add(User(
+            email="candidate@demo.com",
+            hashed_password=get_password_hash("password123"),
+            full_name="Demo Candidate",
+            role=UserRole.candidate,
+            is_active=True,
+        ))
+        db.commit()
+        print("[seed] created demo users: recruiter@demo.com / candidate@demo.com (password: password123)")
+    except Exception as e:
+        print(f"[seed] demo user creation skipped: {e}")
+    finally:
+        db.close()
+
+
+_seed_demo_users()
 
 app = FastAPI(title=settings.APP_NAME, version="1.0.0", docs_url="/api/docs")
 
@@ -172,11 +228,16 @@ async def warm_and_recover():
     async def _recover_orphaned_question_jobs():
         db = SessionLocal()
         try:
+            # Recover both jobs that were mid-flight when the server died AND ones
+            # that failed (e.g. LLM timeout) — a restart is the natural retry point.
             orphans = db.query(Interview).filter(
-                Interview.status == InterviewStatus.questions_generating
+                Interview.status.in_([
+                    InterviewStatus.questions_generating,
+                    InterviewStatus.questions_failed,
+                ])
             ).all()
             if orphans:
-                print(f"Recovering {len(orphans)} orphaned question-generation jobs...")
+                print(f"Recovering {len(orphans)} orphaned/failed question-generation jobs...")
                 ids = [iv.id for iv in orphans]
                 for iid in ids:
                     asyncio.create_task(_generate_questions_bg(iid))

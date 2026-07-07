@@ -56,6 +56,10 @@ export const jobsApi = {
   get: (id: string) => api.get(`/jobs/${id}`),
   update: (id: string, data: any) => api.put(`/jobs/${id}`, data),
   delete: (id: string) => api.delete(`/jobs/${id}`),
+  /** Score all applicants of this job against the JD (resume RAG vs description).
+   *  Runs in the background; poll the interviews list to watch jd_match_score land. */
+  matchCandidates: (id: string, force = false) =>
+    api.post(`/jobs/${id}/match-candidates`, undefined, { params: force ? { force: true } : {} }),
 }
 
 export const interviewsApi = {
@@ -79,6 +83,14 @@ export const interviewsApi = {
     api.post('/interviews/access-by-code', { interview_id, code }),
   /** Recruiter — regenerate the 6-digit access code. Old one stops working. */
   regenerateCode: (id: string) => api.post(`/interviews/${id}/regenerate-code`),
+  /** Recruiter — re-arm a completed interview's link for a fresh attempt.
+   *  Resets transcript/scores/integrity; same URL + access code work again. */
+  reschedule: (id: string) => api.post(`/interviews/${id}/reschedule`),
+  /** Persist the live-agent conversation transcript so end-of-interview scoring
+   *  (which reads interview.transcript) still runs. Sent per-turn + before /end
+   *  when the browser voice agent (voice.foliofyx.in WS) conducts the interview. */
+  syncAgentTranscript: (interview_id: string, messages: Array<{ role: string; content: string; timestamp?: string; question_id?: string }>) =>
+    api.post('/interviews/agent-transcript', { interview_id, messages }),
   /** Upload a ~30s audio chunk to Groq Whisper. Returns { text, cost_usd }.
    *  503 = backend not configured for Groq STT; caller should fall back. */
   transcribeChunk: (interview_id: string, audio: Blob) => {
@@ -109,6 +121,8 @@ export const candidatesApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
   },
+  /** (Re)build resume intelligence (profile + chunks) for a candidate. */
+  buildRag: (id: string) => api.post(`/candidates/${id}/build-rag`),
 }
 
 export const reportsApi = {

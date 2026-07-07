@@ -15,6 +15,7 @@ from typing import Optional
 from app.core.database import get_db
 from app.models.models import Job, Candidate, Interview, InterviewStatus, Company
 from app.services.resume_parser import parse_resume as parse_resume_file
+from app.services.resume_rag import build_candidate_rag
 from app.api.v1.endpoints.interviews import _generate_questions_bg
 
 router = APIRouter()
@@ -139,9 +140,11 @@ async def apply_to_job(
             candidate.phone = phone
 
     # Merge in resume-parsed data
+    fresh_resume = False
     if parsed:
         if parsed.text and (not candidate.resume_text or len(parsed.text) > len(candidate.resume_text or "")):
-            candidate.resume_text = parsed.text[:8000]
+            candidate.resume_text = parsed.text[:12000]
+            fresh_resume = True
         if parsed.skills:
             existing = set(candidate.skills or [])
             candidate.skills = sorted(existing | set(parsed.skills))
@@ -176,7 +179,14 @@ async def apply_to_job(
     db.add(interview)
     db.flush()
     interview_id = interview.id
+    candidate_id = candidate.id
+    if fresh_resume or ((candidate.resume_text or "").strip() and (candidate.rag_status or "none") in ("none", "failed")):
+        candidate.rag_status = "building"
     db.commit()
+    # ORDER MATTERS: background tasks run sequentially. Build the resume brain
+    # FIRST so question generation right after can ground itself in the chunks.
+    if candidate.rag_status == "building":
+        background_tasks.add_task(build_candidate_rag, candidate_id)
     background_tasks.add_task(_generate_questions_bg, interview_id)
 
     return {

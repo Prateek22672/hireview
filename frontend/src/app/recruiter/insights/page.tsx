@@ -11,9 +11,11 @@ import { useQuery } from '@tanstack/react-query'
 import Link from 'next/link'
 import { insightsApi } from '@/lib/api'
 import { TableSkeleton } from '@/components/Loading'
+import VoiceStatusDot from '@/components/VoiceStatusDot'
+import { VOICE_BASE } from '@/lib/voiceAgent'
 import {
   TrendingUp, Zap, DollarSign, Clock, Activity,
-  ArrowUpRight, ExternalLink,
+  ArrowUpRight, ExternalLink, Radio, AlertCircle, PhoneCall, CheckCircle2,
 } from 'lucide-react'
 
 const sw: React.CSSProperties = { fontFamily: "'Switzer', 'Inter', sans-serif" }
@@ -63,10 +65,31 @@ export default function InsightsPage() {
     refetchInterval: 60_000,
   })
 
+  // Voice-service events — the live agent runs in the candidate's browser, so the
+  // frontend reports session_started / connected / session_ended / errors here.
+  const { data: voiceEvents, isLoading: lv } = useQuery({
+    queryKey: ['insights:voice-events'],
+    queryFn: () => insightsApi.events(200, undefined, 'voice_agent').then(r => r.data as any[]),
+    refetchInterval: 15_000,
+  })
+
+  const voice = useMemo(() => {
+    const v = voiceEvents || []
+    const byOp = (op: string) => v.filter(e => e.operation === op).length
+    const sessions = byOp('session_started')
+    const connected = byOp('connected')
+    const completed = byOp('session_ended')
+    const errors = v.filter(e => e.status === 'error').length
+    const warnings = v.filter(e => e.status === 'warning').length
+    const issues = v.filter(e => e.status !== 'ok').slice(0, 6)
+    const connectRate = sessions ? Math.round((connected / sessions) * 100) : null
+    return { sessions, connected, completed, errors, warnings, issues, connectRate, total: v.length }
+  }, [voiceEvents])
+
   const isEmpty = useMemo(() => summary?.all_time?.calls === 0, [summary])
 
   return (
-    <div style={{ ...sw, padding: '40px 48px', maxWidth: '1280px', background: '#fff' }}>
+    <div style={{ ...sw, padding: 'clamp(20px, 4vw, 40px) clamp(16px, 4vw, 48px)', maxWidth: '1280px', background: '#fff' }}>
 
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '32px', gap: '16px', flexWrap: 'wrap' }}>
@@ -94,6 +117,77 @@ export default function InsightsPage() {
         </div>
       </div>
 
+      {/* ── Voice interviewer service ──────────────────────────────────────
+          Live connection health + session/error counts for the voice.foliofyx.in
+          agent that conducts interviews in the candidate's browser. */}
+      <section style={{ border: thinBorder, background: '#fff', marginBottom: '32px' }}>
+        <div style={{ padding: '16px 24px', borderBottom: thinBorder, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{ width: '30px', height: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#000', color: '#cae8a6' }}>
+              <Radio style={{ width: '15px', height: '15px' }} />
+            </div>
+            <div>
+              <p style={{ fontWeight: 400, fontSize: '14px', color: '#000', lineHeight: 1.2 }}>Voice interviewer service</p>
+              <p style={{ fontWeight: 300, fontSize: '11px', color: 'rgba(0,0,0,0.4)' }}>{VOICE_BASE.replace(/^https?:\/\//, '')} · live agent (WebSocket)</p>
+            </div>
+          </div>
+          {/* Live green/red connection dot — polls the service every 15s */}
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '6px 12px', border: thinBorder, background: 'rgba(0,0,0,0.02)' }}>
+            <VoiceStatusDot tone="onLight" pollMs={15000} />
+          </div>
+        </div>
+
+        {/* Metric tiles */}
+        <div className="grid grid-cols-2 lg:grid-cols-4">
+          <VoiceTile icon={<PhoneCall style={{ width: '13px', height: '13px' }} />}
+            label="Sessions started" value={voice.sessions} loading={lv} border />
+          <VoiceTile icon={<CheckCircle2 style={{ width: '13px', height: '13px' }} />}
+            label="Connected" value={voice.connected}
+            sub={voice.connectRate != null ? `${voice.connectRate}% connect rate` : undefined} loading={lv} border />
+          <VoiceTile icon={<CheckCircle2 style={{ width: '13px', height: '13px' }} />}
+            label="Completed" value={voice.completed} loading={lv} border />
+          <VoiceTile icon={<AlertCircle style={{ width: '13px', height: '13px' }} />}
+            label="Errors / failures" value={voice.errors}
+            sub={voice.warnings ? `+${voice.warnings} warnings` : undefined}
+            danger={voice.errors > 0} loading={lv} />
+        </div>
+
+        {/* Recent voice issues — only shown when there are failures to resolve */}
+        {voice.issues.length > 0 && (
+          <div style={{ borderTop: thinBorder }}>
+            <div style={{ padding: '10px 24px', borderBottom: thinBorder }}>
+              <p style={lbl}>Recent voice issues · resolve these</p>
+            </div>
+            <div style={{ padding: '4px 16px 8px' }}>
+              {voice.issues.map((e: any) => {
+                const t = e.created_at ? new Date(e.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
+                const color = e.status === 'error' ? '#dc2626' : '#92400e'
+                return (
+                  <div key={e.id} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '9px 8px', borderBottom: '1px solid rgba(0,0,0,0.05)' }}>
+                    <span style={{ fontSize: '9.5px', fontWeight: 500, padding: '2px 7px', color, background: `${color}15`, border: `1px solid ${color}40`, textTransform: 'uppercase', letterSpacing: '0.04em', whiteSpace: 'nowrap', marginTop: '1px' }}>
+                      {e.operation}
+                    </span>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <p style={{ fontWeight: 300, fontSize: '12px', color: 'rgba(0,0,0,0.7)', lineHeight: 1.5 }}>{e.message || '—'}</p>
+                      <p style={{ fontWeight: 300, fontSize: '10.5px', color: 'rgba(0,0,0,0.4)', marginTop: '2px' }}>
+                        {t}
+                        {e.interview_id && <> · <Link href={`/recruiter/reports/${e.interview_id}`} style={{ color: '#000', textDecoration: 'underline' }}>open interview</Link></>}
+                      </p>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {!lv && voice.total === 0 && (
+          <div style={{ borderTop: thinBorder, padding: '16px 24px', fontWeight: 300, fontSize: '12px', color: 'rgba(0,0,0,0.45)' }}>
+            No voice sessions yet. Counts appear here the moment a candidate starts a live voice interview.
+          </div>
+        )}
+      </section>
+
       {isEmpty && !l1 && (
         <div style={{ border: '1px dashed rgba(0,0,0,0.12)', padding: '40px', textAlign: 'center', marginBottom: '20px' }}>
           <Activity style={{ width: '32px', height: '32px', color: 'rgba(0,0,0,0.18)', margin: '0 auto 12px' }} />
@@ -105,7 +199,7 @@ export default function InsightsPage() {
       )}
 
       {/* Top stats */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '32px' }}>
+      <div className="grid grid-cols-2 lg:grid-cols-4" style={{ gap: '12px', marginBottom: '32px' }}>
         <StatCard
           icon={<DollarSign style={{ width: '15px', height: '15px' }} />}
           label={`Cost · last ${days}d`}
@@ -136,7 +230,7 @@ export default function InsightsPage() {
         />
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '32px' }}>
+      <div className="grid grid-cols-1 lg:grid-cols-2" style={{ gap: '16px', marginBottom: '32px' }}>
 
         {/* By provider */}
         <section style={{ border: thinBorder, background: '#fff' }}>
@@ -409,4 +503,24 @@ function StatCard({ icon, label, value, sub, loading }: { icon: React.ReactNode;
 
 function EmptyRow({ text }: { text: string }) {
   return <div style={{ padding: '24px 16px', textAlign: 'center', fontWeight: 300, fontSize: '12.5px', color: 'rgba(0,0,0,0.4)' }}>{text}</div>
+}
+
+function VoiceTile({ icon, label, value, sub, loading, danger, border }: {
+  icon: React.ReactNode; label: string; value: number; sub?: string; loading?: boolean; danger?: boolean; border?: boolean
+}) {
+  const color = danger ? '#dc2626' : '#000'
+  return (
+    <div style={{ padding: '18px 20px', borderRight: border ? thinBorder : undefined }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '10px', color: danger ? '#dc2626' : 'rgba(0,0,0,0.4)' }}>
+        {icon}
+        <p style={{ ...lbl, color: danger ? '#dc2626' : 'rgba(0,0,0,0.32)' }}>{label}</p>
+      </div>
+      {loading ? (
+        <div style={{ width: '40px', height: '22px', background: 'rgba(0,0,0,0.05)' }} />
+      ) : (
+        <p style={{ fontWeight: 400, fontSize: '22px', letterSpacing: '-0.02em', color, lineHeight: 1 }}>{value}</p>
+      )}
+      {sub && <p style={{ fontWeight: 300, fontSize: '10.5px', color: danger ? 'rgba(220,38,38,0.7)' : 'rgba(0,0,0,0.4)', marginTop: '6px' }}>{sub}</p>}
+    </div>
+  )
 }

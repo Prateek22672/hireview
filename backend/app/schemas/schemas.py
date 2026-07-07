@@ -105,6 +105,8 @@ class JobCreate(BaseModel):
     ai_avatar_style: str = "orb"
     enable_phone_detection: bool = False
     is_publicly_listed: bool = True
+    interview_mode: str = "ai_interactive"   # "ai_interactive" | "predefined"
+    enable_resume_brain: bool = True
 
 
 class JobUpdate(BaseModel):
@@ -130,6 +132,8 @@ class JobUpdate(BaseModel):
     ai_avatar_style: Optional[str] = None
     enable_phone_detection: Optional[bool] = None
     is_publicly_listed: Optional[bool] = None
+    interview_mode: Optional[str] = None
+    enable_resume_brain: Optional[bool] = None
 
 
 class JobResponse(BaseModel):
@@ -158,6 +162,8 @@ class JobResponse(BaseModel):
     ai_avatar_style: str = "orb"
     enable_phone_detection: bool = False
     is_publicly_listed: bool = True
+    interview_mode: str = "ai_interactive"
+    enable_resume_brain: bool = True
     created_at: datetime
 
     class Config:
@@ -181,6 +187,8 @@ class CandidateResponse(BaseModel):
     linkedin_url: Optional[str]
     skills: List[str]
     experience_years: float
+    # RAG readiness — lets the UI show "Resume intelligence: ready/building/none"
+    rag_status: Optional[str] = "none"
     created_at: datetime
 
     class Config:
@@ -223,6 +231,9 @@ class InterviewResponse(BaseModel):
     decided_at: Optional[datetime] = None
     end_reason: Optional[str] = None
     end_reason_detail: Optional[str] = None
+    # JD ↔ resume fit (computed by the matcher; None until run)
+    jd_match_score: Optional[float] = None
+    jd_match: Optional[Dict[str, Any]] = None
     created_at: datetime
     job: Optional[JobResponse] = None
     candidate_profile: Optional[CandidateResponse] = None
@@ -259,6 +270,21 @@ class CheatFlagRequest(BaseModel):
 
 class EndInterviewRequest(BaseModel):
     interview_id: str
+
+
+class AgentTranscriptMessage(BaseModel):
+    role: str                       # "candidate" | "ai" (frontend also sends "user"/"agent")
+    content: str
+    timestamp: Optional[str] = None
+    question_id: Optional[str] = None
+
+
+class AgentTranscriptRequest(BaseModel):
+    """Full conversation transcript captured client-side by the live voice agent.
+    Sent by the frontend during / at the end of a live-agent-WS interview so the
+    normal end-of-interview scoring (which reads interview.transcript) still works."""
+    interview_id: str
+    messages: List[AgentTranscriptMessage] = []
 
 
 # ── Report ─────────────────────────────────────────────────────────────────────

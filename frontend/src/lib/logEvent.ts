@@ -16,6 +16,7 @@ export type EventSource =
   | 'face'        // face-api.js
   | 'phone'       // COCO-SSD phone detector
   | 'stt'         // transcript / autocorrect
+  | 'voice_agent' // live voice-agent WS (voice.foliofyx.in)
   | 'resume'      // parsing
   | 'ui'          // UI-side errors
   | 'browser'    // generic

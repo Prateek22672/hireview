@@ -7,7 +7,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import toast from 'react-hot-toast'
 import Link from 'next/link'
-import { Plus, FileText, ExternalLink, Copy, X, Loader2, Search, RefreshCw, KeyRound } from 'lucide-react'
+import { Plus, FileText, ExternalLink, Copy, X, Loader2, Search, RefreshCw, KeyRound, Target, ArrowDownWideNarrow, RotateCcw } from 'lucide-react'
 import { format } from 'date-fns'
 import { TableSkeleton } from '@/components/Loading'
 
@@ -27,6 +27,9 @@ export default function InterviewsPage() {
   const [showModal, setShowModal] = useState(false)
   const [filter, setFilter] = useState('all')
   const [searchTerm, setSearchTerm] = useState('')
+  const [sortByFit, setSortByFit] = useState(false)
+  // While a JD-match run is in flight, poll faster so scores stream in live.
+  const [matchPollUntil, setMatchPollUntil] = useState(0)
 
   // Fetch the full list ONCE. Filter + search client-side. This eliminates the
   // round-trip-on-every-filter-click delay AND fixes any backend enum mismatch bugs.
@@ -35,6 +38,7 @@ export default function InterviewsPage() {
     queryFn: () => interviewsApi.list(),
     placeholderData: (prev) => prev,
     refetchInterval: (q) => {
+      if (Date.now() < matchPollUntil) return 5000
       const list = (q.state.data as any)?.data || []
       return list.some((i: any) => i.status === 'in_progress' || (i.status === 'completed' && i.overall_score == null)) ? 8000 : false
     },
@@ -63,11 +67,39 @@ export default function InterviewsPage() {
 
   const rawInterviews: any[] = interviews?.data || []
 
+  // JD match run — scores every applicant against their job's description.
+  // Runs per job on the backend; we fan out over all of the recruiter's jobs.
+  const runJdMatch = useMutation({
+    mutationFn: async () => {
+      const jobList: any[] = jobs?.data || []
+      if (!jobList.length) throw new Error('No jobs found')
+      let queued = 0, skipped = 0
+      for (const j of jobList) {
+        try {
+          const r = await jobsApi.matchCandidates(j.id)
+          queued += r.data?.queued || 0
+          skipped += r.data?.skipped_no_resume_intelligence || 0
+        } catch { /* keep going for other jobs */ }
+      }
+      return { queued, skipped }
+    },
+    onSuccess: ({ queued, skipped }) => {
+      if (queued) {
+        toast.success(`Scoring ${queued} candidate(s) against their JD — results stream in below.`, { duration: 5000 })
+        setMatchPollUntil(Date.now() + 120_000)
+        setSortByFit(true)
+      } else {
+        toast(`Nothing new to score.${skipped ? ` ${skipped} candidate(s) have no parsed resume yet.` : ''}`, { icon: 'ℹ️' })
+      }
+    },
+    onError: () => toast.error('Could not start JD matching'),
+  })
+
   // Combined filter + search, derived on every render. Memoized so we don't re-walk
   // the list on unrelated re-renders.
   const allInterviews = useMemo(() => {
     const term = searchTerm.trim().toLowerCase()
-    return rawInterviews.filter(i => {
+    const filtered = rawInterviews.filter(i => {
       if (filter !== 'all' && i.status !== filter) return false
       if (!term) return true
       const hay = [
@@ -79,7 +111,11 @@ export default function InterviewsPage() {
       ].filter(Boolean).join(' ').toLowerCase()
       return hay.includes(term)
     })
-  }, [rawInterviews, filter, searchTerm])
+    if (sortByFit) {
+      return [...filtered].sort((a, b) => (b.jd_match_score ?? -1) - (a.jd_match_score ?? -1))
+    }
+    return filtered
+  }, [rawInterviews, filter, searchTerm, sortByFit])
 
   const STATUS_FILTERS = ['all', 'scheduled', 'in_progress', 'completed', 'no_show']
   const copyLink = (id: string) => { navigator.clipboard.writeText(`${window.location.origin}/interview/${id}`); toast.success('Link copied') }
@@ -93,8 +129,18 @@ export default function InterviewsPage() {
     onError: () => toast.error('Could not regenerate code'),
   })
 
+  // Re-arm a completed interview's one-time link for a fresh attempt.
+  const reschedule = useMutation({
+    mutationFn: (id: string) => interviewsApi.reschedule(id),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['interviews'] })
+      toast.success(`Rescheduled — same link + code ${res.data.access_code} work again.`, { duration: 6000 })
+    },
+    onError: (err: any) => toast.error(err.response?.data?.detail || 'Could not reschedule'),
+  })
+
   return (
-    <div style={{ ...sw, padding: '40px 48px', maxWidth: '1280px', background: '#fff' }}>
+    <div style={{ ...sw, padding: 'clamp(20px, 4vw, 40px) clamp(16px, 4vw, 48px)', maxWidth: '1280px', background: '#fff' }}>
 
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '24px', gap: '16px', flexWrap: 'wrap' }}>
@@ -107,6 +153,14 @@ export default function InterviewsPage() {
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <button onClick={() => runJdMatch.mutate()} disabled={runJdMatch.isPending}
+            title="Score every applicant's parsed resume against their job's description. AI suggests who to fast-track."
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', padding: '9px 16px', border: '1px solid rgba(61,107,34,0.35)', background: 'rgba(202,232,166,0.15)', color: '#3d6b22', fontWeight: 400, fontSize: '13px', cursor: 'pointer', ...sw, opacity: runJdMatch.isPending ? 0.6 : 1 }}>
+            {runJdMatch.isPending
+              ? <Loader2 style={{ width: '13px', height: '13px', animation: 'spin 0.8s linear infinite' }} />
+              : <Target style={{ width: '13px', height: '13px' }} />}
+            Match to JD
+          </button>
           <Link href="/recruiter/interviews/bulk"
             style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', padding: '9px 16px', border: thinBorder, color: '#000', fontWeight: 400, fontSize: '13px', textDecoration: 'none' }}>
             <FileText style={{ width: '13px', height: '13px' }} /> Bulk import
@@ -159,18 +213,25 @@ export default function InterviewsPage() {
         <table style={{ width: '100%', fontSize: '13px', borderCollapse: 'collapse' }}>
           <thead>
             <tr style={{ borderBottom: thinBorder, background: 'rgba(0,0,0,0.02)' }}>
-              {['Candidate', 'Position', 'Status', 'Score', 'Recommendation', 'Decision', 'Date', 'Code', ''].map(h => (
-                <th key={h} style={{ ...lbl, padding: '12px 16px', textAlign: h === 'Score' ? 'center' : h === '' ? 'right' : 'left', fontWeight: 500 }}>{h}</th>
+              {['Candidate', 'Position', 'JD fit', 'Status', 'Score', 'Recommendation', 'Decision', 'Date', 'Code', ''].map(h => (
+                h === 'JD fit' ? (
+                  <th key={h} onClick={() => setSortByFit(v => !v)} title="Resume ↔ JD fit. Click to sort by best fit."
+                    style={{ ...lbl, padding: '12px 16px', textAlign: 'center', fontWeight: 500, cursor: 'pointer', color: sortByFit ? '#3d6b22' : lbl.color as string, whiteSpace: 'nowrap' }}>
+                    JD fit {sortByFit && <ArrowDownWideNarrow style={{ width: '10px', height: '10px', display: 'inline', verticalAlign: 'middle' }} />}
+                  </th>
+                ) : (
+                  <th key={h} style={{ ...lbl, padding: '12px 16px', textAlign: h === 'Score' ? 'center' : h === '' ? 'right' : 'left', fontWeight: 500 }}>{h}</th>
+                )
               ))}
             </tr>
           </thead>
           <tbody>
             {isLoading && rawInterviews.length === 0 ? (
-              <tr><td colSpan={9} style={{ padding: 0 }}>
+              <tr><td colSpan={10} style={{ padding: 0 }}>
                 <TableSkeleton rows={5} cols={8} />
               </td></tr>
             ) : allInterviews.length === 0 ? (
-              <tr><td colSpan={9} style={{ padding: '48px', textAlign: 'center', fontWeight: 300, fontSize: '13px', color: 'rgba(0,0,0,0.4)' }}>
+              <tr><td colSpan={10} style={{ padding: '48px', textAlign: 'center', fontWeight: 300, fontSize: '13px', color: 'rgba(0,0,0,0.4)' }}>
                 {searchTerm || filter !== 'all'
                   ? `No interviews matching "${searchTerm || filter}". Try a different filter.`
                   : 'No interviews found. Schedule one to get started.'}
@@ -195,6 +256,9 @@ export default function InterviewsPage() {
                 </td>
                 <td style={{ padding: '12px 16px', fontWeight: 300, fontSize: '13px', color: 'rgba(0,0,0,0.55)', maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {i.job?.title || '—'}
+                </td>
+                <td style={{ padding: '12px 16px', textAlign: 'center' }}>
+                  <JdFitCell score={i.jd_match_score} match={i.jd_match} ragStatus={i.candidate_profile?.rag_status} />
                 </td>
                 <td style={{ padding: '12px 16px' }}><StatusBadge status={i.status} /></td>
                 <td style={{ padding: '12px 16px', textAlign: 'center' }}><ScoreCell score={i.overall_score} status={i.status} /></td>
@@ -235,6 +299,16 @@ export default function InterviewsPage() {
                 <td style={{ padding: '12px 16px', textAlign: 'right' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px', justifyContent: 'flex-end' }}>
                     <IconBtn onClick={() => copyLink(i.id)} title="Copy link"><Copy style={{ width: '13px', height: '13px' }} /></IconBtn>
+                    {i.status === 'completed' && (
+                      <IconBtn title="Reschedule — re-arm this link for a fresh attempt (wipes the previous attempt's transcript & scores)"
+                        onClick={() => {
+                          if (confirm('Reschedule this interview?\n\nThe previous attempt (transcript, scores, integrity) will be wiped and the SAME link + access code will work again for a fresh attempt.')) {
+                            reschedule.mutate(i.id)
+                          }
+                        }}>
+                        <RotateCcw style={{ width: '13px', height: '13px' }} />
+                      </IconBtn>
+                    )}
                     {i.status === 'completed' && (
                       <Link href={`/recruiter/reports/${i.id}`} title="View report"
                         style={{ padding: '6px', color: 'rgba(0,0,0,0.3)', display: 'flex', transition: 'color 0.15s' }}
@@ -377,6 +451,41 @@ function DecisionSelect({ value, disabled, onChange }: { value: string; disabled
       }}>
       {DECISION_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
     </select>
+  )
+}
+
+/**
+ * JD ↔ resume fit cell. Score + mini bar + verdict; hover shows the AI's
+ * one-liner, matched skills and gaps. "AI pick" flag on strong fits so the
+ * recruiter's eye lands on who to fast-track — the decision stays manual.
+ */
+function JdFitCell({ score, match, ragStatus }: { score?: number | null; match?: any; ragStatus?: string }) {
+  if (score == null) {
+    if (ragStatus === 'building') return <span style={{ fontWeight: 300, fontSize: '11px', color: '#92400e' }}>Parsing…</span>
+    if (ragStatus === 'ready') return <span style={{ fontWeight: 300, fontSize: '11px', color: 'rgba(0,0,0,0.35)' }}>Not scored</span>
+    return <span title="No resume uploaded — JD matching needs a parsed resume" style={{ color: 'rgba(0,0,0,0.2)', fontSize: '12px' }}>—</span>
+  }
+  const color = score >= 75 ? '#3d6b22' : score >= 50 ? '#92400e' : '#dc2626'
+  const strong = (match?.verdict === 'strong_fit') || score >= 80
+  const tip = [
+    match?.one_liner,
+    match?.matched_skills?.length ? `Matches: ${match.matched_skills.slice(0, 8).join(', ')}` : '',
+    match?.gaps?.length ? `Gaps: ${match.gaps.slice(0, 4).join(', ')}` : '',
+  ].filter(Boolean).join('\n')
+  return (
+    <div title={tip} style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '3px', cursor: 'help' }}>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+        <span style={{ fontWeight: 400, fontSize: '13px', color, letterSpacing: '-0.01em' }}>{Math.round(score)}</span>
+        {strong && (
+          <span style={{ fontSize: '8.5px', fontWeight: 500, letterSpacing: '0.06em', textTransform: 'uppercase', padding: '1px 5px', background: '#cae8a6', color: '#1f3d0f' }}>
+            AI pick
+          </span>
+        )}
+      </span>
+      <span style={{ width: '44px', height: '3px', background: 'rgba(0,0,0,0.06)', display: 'block' }}>
+        <span style={{ width: `${Math.min(100, score)}%`, height: '100%', background: color, display: 'block' }} />
+      </span>
+    </div>
   )
 }
 

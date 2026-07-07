@@ -119,6 +119,17 @@ class Job(Base):
     # the bulk-import + per-candidate Schedule link buttons.
     is_publicly_listed = Column(Boolean, default=True)
 
+    # ── Interview mode (recruiter-selectable) ─────────────────────────────────
+    # "ai_interactive" — the AI conducts a dynamic conversation. With
+    #                    enable_resume_brain it is loaded with the candidate's
+    #                    parsed+chunked resume ("brain") and asks questions
+    #                    grounded in their actual work.
+    # "predefined"     — the AI asks ONLY the recruiter's custom_questions,
+    #                    in order, with minimal adaptation.
+    interview_mode = Column(String, default="ai_interactive")
+    # Load the candidate's resume RAG data into a temporary per-interview brain.
+    enable_resume_brain = Column(Boolean, default=True)
+
 
 # ── Add to Interview later (this column is added on the Interview class below;
 #    the duplicate-looking placement here is just to group new fields in main.py
@@ -146,6 +157,19 @@ class Candidate(Base):
     linkedin_url = Column(String, nullable=True)
     skills = Column(JSON, default=list)
     experience_years = Column(Float, default=0)
+
+    # ── RAG (resume intelligence) ─────────────────────────────────────────────
+    # resume_profile: LLM-structured resume — {headline, summary, skills{...},
+    #   experience[], projects[], education[], certifications[], achievements[]}
+    # resume_chunks: section-aware retrieval chunks — [{id, section, title,
+    #   content, keywords[], weight, embedding?}]. Small per candidate (8-25),
+    #   so JSON storage beats a join table here.
+    # rag_status: "none" | "building" | "ready" | "failed"
+    resume_profile = Column(JSON, nullable=True)
+    resume_chunks = Column(JSON, nullable=True)
+    rag_status = Column(String, default="none")
+    rag_updated_at = Column(DateTime(timezone=True), nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     interviews = relationship("Interview", back_populates="candidate_profile")
@@ -216,6 +240,13 @@ class Interview(Base):
     #         "candidate_ended_early" | "system_error" | "abandoned" | None
     end_reason = Column(String, nullable=True)
     end_reason_detail = Column(Text, nullable=True)
+
+    # ── JD ↔ candidate match (computed from resume RAG vs job description) ────
+    # jd_match_score: 0-100 blended fit score. jd_match: full breakdown —
+    # {score, skill_overlap_pct, matched_skills[], missing_skills[],
+    #  experience_fit, reasons[], verdict, computed_at}
+    jd_match_score = Column(Float, nullable=True)
+    jd_match = Column(JSON, nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())

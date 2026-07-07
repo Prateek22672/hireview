@@ -55,11 +55,19 @@ export default function RecruiterDashboard() {
     .sort((a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     .slice(0, 6)
 
+  // AI's strongest resume↔JD fits — the "who should I look at first" panel.
+  const topFits = useMemo(() =>
+    allInterviews
+      .filter((i: any) => i.jd_match_score != null)
+      .sort((a: any, b: any) => b.jd_match_score - a.jd_match_score)
+      .slice(0, 5),
+    [allInterviews])
+
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'
 
   return (
-    <div style={{ ...sw, padding: '40px 48px', maxWidth: '1280px', background: '#fff' }}>
+    <div style={{ ...sw, padding: 'clamp(20px, 4vw, 40px) clamp(16px, 4vw, 48px)', maxWidth: '1280px', background: '#fff' }}>
 
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '40px', gap: '16px', flexWrap: 'wrap' }}>
@@ -82,7 +90,7 @@ export default function RecruiterDashboard() {
       </div>
 
       {/* Top stats */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '16px' }}>
+      <div className="grid grid-cols-2 lg:grid-cols-4" style={{ gap: '12px', marginBottom: '16px' }}>
         <StatCard label="Active jobs"  value={jobs?.data?.length || 0}        icon={<Briefcase style={{ width: '15px', height: '15px' }} />} href="/recruiter/jobs" />
         <StatCard label="Candidates"   value={candidates?.data?.length || 0}  icon={<Users style={{ width: '15px', height: '15px' }} />}      href="/recruiter/candidates" />
         <StatCard label="Completed"    value={completed.length}                icon={<CheckCircle2 style={{ width: '15px', height: '15px' }} />} />
@@ -92,7 +100,7 @@ export default function RecruiterDashboard() {
 
       {/* Insights */}
       {completed.length > 0 && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '32px' }}>
+        <div className="grid grid-cols-2 lg:grid-cols-4" style={{ gap: '12px', marginBottom: '32px' }}>
           <InsightTile icon={<TrendingUp style={{ width: '13px', height: '13px' }} />} label="Avg score" value={`${insights.avgScore}%`} color={insights.avgScore >= 65 ? '#3d6b22' : '#92400e'} />
           <InsightTile icon={<CheckCircle2 style={{ width: '13px', height: '13px' }} />} label="Strong hires" value={String(insights.strongHires)} color="#3d6b22" />
           <InsightTile icon={<AlertTriangle style={{ width: '13px', height: '13px' }} />} label="Integrity flags" value={String(insights.integrityFlagged)} color={insights.integrityFlagged > 0 ? '#dc2626' : 'rgba(0,0,0,0.4)'} />
@@ -100,7 +108,7 @@ export default function RecruiterDashboard() {
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '16px' }}>
+      <div className="grid grid-cols-1 lg:grid-cols-[2fr_1fr]" style={{ gap: '16px' }}>
 
         {/* Recent interviews */}
         <section style={{ border: thinBorder, background: '#fff' }}>
@@ -155,6 +163,41 @@ export default function RecruiterDashboard() {
               <QuickAction href="/recruiter/candidates"      icon={<Users style={{ width: '13px', height: '13px' }} />}    label="Browse candidates" />
             </div>
           </section>
+
+          {/* Best JD fits — the AI's shortlist suggestion. Decision stays manual. */}
+          {topFits.length > 0 && (
+            <section style={{ border: thinBorder }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 20px', borderBottom: thinBorder }}>
+                <p style={lbl}>Best JD fits · AI suggested</p>
+                <Link href="/recruiter/interviews" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#000', fontSize: '11px', fontWeight: 300, textDecoration: 'none' }}>
+                  All <ArrowUpRight style={{ width: '10px', height: '10px' }} />
+                </Link>
+              </div>
+              <div style={{ padding: '8px' }}>
+                {topFits.map((iv: any) => {
+                  const score = Math.round(iv.jd_match_score)
+                  const color = score >= 75 ? '#3d6b22' : score >= 50 ? '#92400e' : '#dc2626'
+                  return (
+                    <Link key={iv.id} href={iv.status === 'completed' ? `/recruiter/reports/${iv.id}` : '/recruiter/interviews'}
+                      title={iv.jd_match?.one_liner || ''}
+                      style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '9px 12px', textDecoration: 'none', transition: 'background 0.15s' }}
+                      onMouseEnter={e => (e.currentTarget.style.background = 'rgba(0,0,0,0.02)')}
+                      onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <p style={{ fontWeight: 400, fontSize: '12.5px', color: '#000', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {iv.candidate_profile?.full_name || 'Unknown'}
+                        </p>
+                        <div style={{ height: '3px', background: 'rgba(0,0,0,0.05)', marginTop: '5px' }}>
+                          <div style={{ height: '100%', width: `${Math.min(100, score)}%`, background: color }} />
+                        </div>
+                      </div>
+                      <span style={{ fontWeight: 400, fontSize: '13px', color, flexShrink: 0 }}>{score}</span>
+                    </Link>
+                  )
+                })}
+              </div>
+            </section>
+          )}
 
           <section style={{ border: thinBorder }}>
             <div style={{ padding: '14px 20px', borderBottom: thinBorder }}><p style={lbl}>Pipeline</p></div>

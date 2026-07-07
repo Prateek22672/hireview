@@ -17,7 +17,8 @@ from app.models.models import Interview, Job, Candidate, User, InterviewMessage,
 from app.schemas.schemas import (
     InterviewCreate, InterviewResponse,
     SubmitAudioRequest, SubmitCodeRequest,
-    CheatFlagRequest, EndInterviewRequest
+    CheatFlagRequest, EndInterviewRequest,
+    AgentTranscriptRequest,
 )
 from app.services import ai_service
 from app.services.report_service import generate_report
@@ -60,6 +61,12 @@ def create_interview(
     db.commit()
     db.refresh(interview)
 
+    # Resume brain first (background tasks run in order), then question generation.
+    if (candidate.resume_text or "").strip() and (candidate.rag_status or "none") in ("none", "failed"):
+        candidate.rag_status = "building"
+        db.commit()
+        from app.services.resume_rag import build_candidate_rag
+        background_tasks.add_task(build_candidate_rag, candidate.id)
     # Kick off LLM question generation so they're ready by the time the candidate opens the link.
     background_tasks.add_task(_generate_questions_bg, interview.id)
 
@@ -188,6 +195,12 @@ def bulk_create_interviews(
             db.add(interview)
             db.flush()
             created.append({"id": interview.id, "email": email, "name": name, "access_code": interview.access_code})
+            # Resume brain first (tasks run sequentially), then question generation
+            # — so questions can ground themselves in the freshly built chunks.
+            if (candidate.resume_text or "").strip() and (candidate.rag_status or "none") in ("none", "failed"):
+                candidate.rag_status = "building"
+                from app.services.resume_rag import build_candidate_rag
+                background_tasks.add_task(build_candidate_rag, candidate.id)
             background_tasks.add_task(_generate_questions_bg, interview.id)
         except Exception as e:
             errors.append({"row": idx + 1, "error": str(e)})
@@ -253,23 +266,51 @@ async def start_interview(
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
 
+    # ONE-TIME LINK: a completed interview can never be re-entered from the same
+    # link. If it was ended by mistake, the recruiter has a Reschedule action
+    # that re-arms this exact link for a fresh attempt.
+    if interview.status == InterviewStatus.completed:
+        raise HTTPException(
+            status_code=409,
+            detail="This interview has already been completed. If it was ended by "
+                   "mistake, ask the recruiter to reschedule — the same link will work again.",
+        )
+    if interview.status == InterviewStatus.cancelled:
+        raise HTTPException(status_code=409, detail="This interview was cancelled by the recruiter.")
+
     job = interview.job
     candidate = interview.candidate_profile
+
+    # ── Assemble the temporary interview BRAIN ─────────────────────────────────
+    # The candidate's parsed + chunked resume, loaded into this session only.
+    # Assembled fresh here, returned to the client for the live agent's prompt,
+    # and NEVER persisted on the interview row — a temporary room for this
+    # interview that exists exactly as long as the session does.
+    brain_enabled = bool(getattr(job, "enable_resume_brain", True))
+    interview_mode = getattr(job, "interview_mode", None) or "ai_interactive"
+    brain_context = ""
+    if brain_enabled and candidate and candidate.rag_status == "ready":
+        from app.services.resume_rag import build_brain_context
+        brain_context = build_brain_context(candidate.resume_profile, candidate.resume_chunks, max_chars=4200)
 
     # Use pre-generated questions if available (background task at interview-create time).
     # Fall back to synchronous generation if they were never produced.
     questions = interview.generated_questions or []
     if not questions:
-        questions = await ai_service.generate_interview_questions(
-            job_title=job.title,
-            topics=job.interview_topics or ["General"],
-            difficulty=job.difficulty_level or "medium",
-            num_questions=job.num_questions or 8,
-            include_coding=job.include_coding or False,
-            coding_languages=job.coding_languages or ["python"],
-            custom_questions=job.custom_questions or [],
-            resume_text=candidate.resume_text if candidate else None,
-        )
+        if interview_mode == "predefined" and (job.custom_questions or []):
+            questions = _questions_from_predefined(job)
+        else:
+            questions = await ai_service.generate_interview_questions(
+                job_title=job.title,
+                topics=job.interview_topics or ["General"],
+                difficulty=job.difficulty_level or "medium",
+                num_questions=job.num_questions or 8,
+                include_coding=job.include_coding or False,
+                coding_languages=job.coding_languages or ["python"],
+                custom_questions=job.custom_questions or [],
+                resume_text=candidate.resume_text if candidate else None,
+                resume_brain=brain_context or None,
+            )
 
     # Phase 1: friendly untimed intro (canned — no LLM needed, instant).
     first_name = (candidate.full_name.split()[0] if candidate and candidate.full_name else "there")
@@ -308,6 +349,11 @@ async def start_interview(
         "per_question_sec": per_question_sec,
         "total_seconds": total_seconds,
         "duration_minutes": job.duration_minutes or 30,
+        # Interview brain (temporary, per-session — the client feeds this into
+        # the live agent's system prompt; it is not stored on the interview).
+        "interview_mode": interview_mode,
+        "brain_enabled": brain_enabled and bool(brain_context),
+        "brain_context": brain_context,
     }
 
 
@@ -458,6 +504,8 @@ async def submit_audio(data: SubmitAudioRequest, db: Session = Depends(get_db)):
     interview = db.query(Interview).filter(Interview.id == data.interview_id).first()
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
+    if interview.status == InterviewStatus.completed:
+        raise HTTPException(status_code=409, detail="Interview already completed")
 
     transcript_text = data.transcript_text or ""  # use browser STT text directly
 
@@ -838,6 +886,57 @@ def report_cheat_flag(data: CheatFlagRequest, db: Session = Depends(get_db)):
 
 
 # ── End Interview + Score ──────────────────────────────────────────────────────
+# ── Candidate: Sync live-agent transcript ─────────────────────────────────────
+@router.post("/agent-transcript")
+def sync_agent_transcript(data: AgentTranscriptRequest, db: Session = Depends(get_db)):
+    """
+    Persist the conversation transcript captured client-side by the live voice
+    agent (the voice.foliofyx.in WebSocket runs STT + LLM + TTS in the browser,
+    so the backend never sees the turns as they happen).
+
+    We OVERWRITE interview.transcript with the normalized message list. The
+    frontend holds the authoritative transcript and re-sends the full array
+    (idempotent), typically after every completed turn and once more right
+    before /end. This keeps end-of-interview scoring — which reads
+    interview.transcript — working unchanged in live-agent mode.
+
+    Public (no auth): candidates accessing via a code are not logged in.
+    """
+    interview = db.query(Interview).filter(Interview.id == data.interview_id).first()
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    # A completed interview is closed — a stale tab must not overwrite its transcript.
+    if interview.status == InterviewStatus.completed:
+        raise HTTPException(status_code=409, detail="Interview already completed")
+
+    # Normalize roles to the shape the scorer expects: candidate answers must be
+    # role "candidate" (or "user"), AI turns role "ai". The frontend may send
+    # "user"/"agent" — map them here so score_interview reads them correctly.
+    role_map = {"user": "candidate", "candidate": "candidate", "ai": "ai", "agent": "ai"}
+    normalized = []
+    for m in (data.messages or []):
+        content = (m.content or "").strip()
+        if not content:
+            continue
+        normalized.append({
+            "role": role_map.get((m.role or "").lower(), "candidate"),
+            "content": content,
+            "timestamp": m.timestamp or datetime.utcnow().isoformat(),
+            **({"question_id": m.question_id} if m.question_id else {}),
+        })
+
+    interview.transcript = normalized
+    # First sync of a live-agent interview → mark it in progress if it isn't already.
+    if interview.status == InterviewStatus.scheduled:
+        interview.status = InterviewStatus.in_progress
+        if not interview.started_at:
+            interview.started_at = datetime.utcnow()
+    db.commit()
+
+    candidate_turns = sum(1 for m in normalized if m["role"] == "candidate")
+    return {"ok": True, "message_count": len(normalized), "candidate_turns": candidate_turns}
+
+
 @router.post("/end/{interview_id}")
 async def end_interview(
     interview_id: str,
@@ -902,6 +1001,67 @@ def access_interview_by_code(
     # Return the same enrichment as /access/{token} — the interview page
     # already knows how to consume this shape.
     return _enrich(interview)
+
+
+# ── Recruiter: Reschedule (re-arm a completed interview's link) ────────────────
+@router.post("/{interview_id}/reschedule")
+def reschedule_interview(
+    interview_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_recruiter),
+):
+    """
+    Re-arm a completed/cancelled interview for a FRESH attempt on the SAME link.
+    Use case: the interview was ended by mistake (accidental click, browser
+    crash, integrity false-positive). Everything from the previous attempt is
+    reset — transcript, scores, integrity, cheat flags, end reason, decision —
+    while the link, access code, candidate, job and generated questions are kept
+    so the candidate can simply reopen the same URL and start over.
+    """
+    interview = db.query(Interview).filter(Interview.id == interview_id).first()
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    job = interview.job
+    if job and job.company_id != current_user.company_id:
+        raise HTTPException(status_code=403, detail="Not your interview")
+    if interview.status not in (InterviewStatus.completed, InterviewStatus.cancelled, InterviewStatus.no_show):
+        raise HTTPException(status_code=400, detail="Only a completed, cancelled or no-show interview can be rescheduled")
+
+    # Reset the attempt — keep identity (link, code, candidate, job, questions, JD match)
+    interview.status = InterviewStatus.questions_ready if interview.generated_questions else InterviewStatus.scheduled
+    interview.started_at = None
+    interview.ended_at = None
+    interview.duration_seconds = None
+    interview.transcript = []
+    interview.code_submissions = []
+    interview.overall_score = None
+    interview.topic_scores = {}
+    interview.communication_score = None
+    interview.technical_score = None
+    interview.confidence_score = None
+    interview.ai_recommendation = None
+    interview.ai_summary = None
+    interview.strengths = []
+    interview.weaknesses = []
+    interview.detailed_feedback = {}
+    interview.cheat_flags = []
+    interview.integrity_score = 100.0
+    interview.tab_switches = 0
+    interview.multiple_faces_count = 0
+    interview.suspicious_audio_events = 0
+    interview.end_reason = None
+    interview.end_reason_detail = None
+    interview.report_url = None
+    interview.hire_decision = "pending"
+    interview.decision_note = None
+    interview.decided_at = None
+    db.commit()
+    return {
+        "message": "Interview rescheduled — the same link and access code work again for a fresh attempt.",
+        "interview_id": interview.id,
+        "status": interview.status.value if hasattr(interview.status, "value") else str(interview.status),
+        "access_code": interview.access_code,
+    }
 
 
 # ── Recruiter: Regenerate access code ─────────────────────────────────────────
@@ -1042,6 +1202,37 @@ async def _score_and_report(interview_id: str):
 
 
 # ── Background: pre-generate questions at interview-create time ────────────────
+def _questions_from_predefined(job: Job) -> list:
+    """Build the question list directly from the recruiter's custom_questions —
+    zero LLM cost, exact wording preserved. Types are inferred heuristically so
+    coding questions still open the editor."""
+    import re as _re
+    CODE_RE = _re.compile(r"^\s*(write|implement|code|build|given\b.*write)", _re.IGNORECASE)
+    BEHAV_RE = _re.compile(r"\b(tell me about a time|describe a situation|have you ever)\b", _re.IGNORECASE)
+    primary_lang = ((job.coding_languages or ["python"])[0]).lower()
+    starters = {"python": "# write your solution here\n", "javascript": "// write your solution here\n",
+                "typescript": "// write your solution here\n", "java": "// write your solution here\n"}
+    out = []
+    topics = job.interview_topics or ["General"]
+    for i, text in enumerate(job.custom_questions or []):
+        text = (text or "").strip()
+        if not text:
+            continue
+        is_code = bool(CODE_RE.match(text)) and (job.include_coding or False)
+        qtype = "coding" if is_code else ("behavioral" if BEHAV_RE.search(text) else "verbal")
+        out.append({
+            "id": f"q{i + 1}",
+            "text": text,
+            "topic": topics[i % len(topics)],
+            "type": qtype,
+            "difficulty": (job.difficulty_level.value if hasattr(job.difficulty_level, "value") else str(job.difficulty_level or "medium")),
+            "expected_points": [],
+            "follow_ups": [],
+            "coding_starter": ({primary_lang: starters.get(primary_lang, "// write your solution here\n")} if is_code else None),
+        })
+    return out
+
+
 async def _generate_questions_bg(interview_id: str):
     """Generate interview questions in the background so the candidate gets an instant start."""
     from app.core.database import SessionLocal
@@ -1059,7 +1250,25 @@ async def _generate_questions_bg(interview_id: str):
             db.commit()
             return
 
-        print(f"_generate_questions_bg: starting LLM question generation for {interview_id}")
+        # ── Predefined mode: the recruiter's questions verbatim, no LLM ───────
+        if (getattr(job, "interview_mode", None) or "ai_interactive") == "predefined" and (job.custom_questions or []):
+            questions = _questions_from_predefined(job)
+            interview.generated_questions = questions
+            interview.status = InterviewStatus.questions_ready
+            db.commit()
+            print(f"_generate_questions_bg: {interview_id} -> {len(questions)} predefined questions (no LLM)")
+            return
+
+        # ── AI-interactive mode: brain-grounded generation ─────────────────────
+        # Use the structured resume brain when the candidate's RAG is ready —
+        # dramatically better personalization than a raw text slice.
+        resume_brain = None
+        if candidate and getattr(job, "enable_resume_brain", True) and (candidate.rag_status == "ready"):
+            from app.services.resume_rag import build_brain_context
+            resume_brain = build_brain_context(candidate.resume_profile, candidate.resume_chunks, max_chars=3500)
+
+        print(f"_generate_questions_bg: starting LLM question generation for {interview_id}"
+              f" (brain={'yes' if resume_brain else 'no'})")
         questions = await ai_service.generate_interview_questions(
             job_title=job.title,
             topics=job.interview_topics or ["General"],
@@ -1069,6 +1278,7 @@ async def _generate_questions_bg(interview_id: str):
             coding_languages=job.coding_languages or ["python"],
             custom_questions=job.custom_questions or [],
             resume_text=candidate.resume_text if candidate else None,
+            resume_brain=resume_brain,
         )
 
         interview.generated_questions = questions
@@ -1076,7 +1286,7 @@ async def _generate_questions_bg(interview_id: str):
         db.commit()
         print(f"_generate_questions_bg: {interview_id} -> {len(questions)} questions ready")
     except Exception as e:
-        print(f"_generate_questions_bg error: {e}")
+        print(f"_generate_questions_bg error: {e!r}")  # repr — ReadTimeout's str() is empty
         try:
             interview = db.query(Interview).filter(Interview.id == interview_id).first()
             if interview:

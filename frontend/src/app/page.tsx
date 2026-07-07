@@ -213,7 +213,7 @@ export default function Home() {
                   style={{ width: '1px', height: '88px', background: 'rgba(0,0,0,0.15)', marginTop: '4px' }}
                 />
                 <div>
-                  <p style={{ fontWeight: 300, fontSize: '14px', lineHeight: 1.75, color: 'rgba(0,0,0,0.5)', maxWidth: '260px', marginBottom: '28px' }}>
+                  <p style={{ fontWeight: 300, fontSize: '13.5px', lineHeight: 1.7, color: 'rgba(0,0,0,0.52)', maxWidth: '280px', marginTop: '6px', marginBottom: '36px' }}>
                     Personalized AI interviews for every applicant — grounded in their actual resume. Ranked shortlist with integrity scores and video evidence.
                   </p>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -370,12 +370,12 @@ export default function Home() {
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-3" style={{ borderTop: '1px solid rgba(0,0,0,0.09)' }}>
             {[
-              { n: '01', icon: <Upload size={17} />, title: 'Bulk resume import', body: 'Drop a folder of PDFs. We extract name, email, phone, skills, and experience locally — no API fees.' },
-              { n: '02', icon: <Brain size={17} />, title: 'Resume-grounded questions', body: 'The AI sees each candidate\'s resume and asks questions about their actual projects, not generic prompts.' },
-              { n: '03', icon: <Mic size={17} />, title: 'Natural voice interview', body: 'Browser-native neural voice + live transcription. No headsets, no plugins, no per-minute charges.' },
-              { n: '04', icon: <Shield size={17} />, title: 'Live integrity score', body: 'Face match every 60 seconds. Tab switches, multiple faces, and no-shows caught and timestamped.' },
-              { n: '05', icon: <Zap size={17} />, title: 'Instant AI review', body: 'Scoring runs the moment an interview ends — recommendation, strengths, weaknesses in under a minute.' },
-              { n: '06', icon: <FileText size={17} />, title: 'Decision workflow', body: 'Pending → In review → Accepted / Rejected. Candidate sees status. No silent rejections.' },
+              { n: '01', icon: <Brain size={17} />, title: 'Resume intelligence (RAG)', body: 'Any resume, any layout — parsed into a structured profile and semantically chunked. The AI interviewer reads it before the call and asks about their actual projects and impact claims.' },
+              { n: '02', icon: <Zap size={17} />, title: 'JD-match shortlisting', body: 'Every applicant scored against your job description — skill overlap, experience depth, AI reasoning. Ranked shortlist with "AI pick" flags. You keep the final call.' },
+              { n: '03', icon: <Mic size={17} />, title: 'Live voice interviewer', body: 'A real-time speech-to-speech AI holds the conversation — natural voice, instant turn-taking, resume-aware follow-ups. No headsets, no plugins.' },
+              { n: '04', icon: <Shield size={17} />, title: 'Integrity + one-time links', body: 'Face match, tab-switch and phone detection, live integrity score. Every interview link works exactly once — completed interviews can\'t be reopened or replayed.' },
+              { n: '05', icon: <Upload size={17} />, title: 'Bulk resume import', body: 'Drop a folder of PDFs. Name, email, skills and experience extracted in seconds; personalized interview links generated for all of them at once.' },
+              { n: '06', icon: <FileText size={17} />, title: 'Instant review + decisions', body: 'Scoring runs the moment an interview ends. Pending → In review → Accepted / Rejected — the candidate sees their status live. No silent rejections.' },
             ].map((f, i) => (
               <div
                 key={f.n}
@@ -479,37 +479,37 @@ export default function Home() {
               {
                 step: '02',
                 side: 'candidate',
-                title: 'Candidate discovers + applies',
-                body: 'Lands on /jobs from a shared link, search engine, or your outreach. Picks a role. Drops in name + email (resume optional). One click — application received.',
-                meta: ['No signup wall', 'Resume auto-parsed', 'Interview link in 5 seconds'],
+                title: 'Candidates apply — resumes parsed instantly',
+                body: 'They land on /jobs, pick the role, drop name + email + resume. Every resume — whatever the design — is parsed into a structured profile and semantically chunked. All applicants appear in your Candidates page with "Intelligence ready" status.',
+                meta: ['No signup wall', 'Any resume layout', 'Deep-parsed + chunked'],
               },
               {
                 step: '03',
-                side: 'candidate',
-                title: 'Candidate takes the AI interview',
-                body: 'Face verification + mic check. AI greets them, asks resume-grounded questions, listens with attention. Hands-free voice — no clicking, no typing. ~30 minutes, take it when ready.',
-                meta: ['Resume-grounded Q&A', 'Live integrity scoring', 'Smooth voice-only flow'],
+                side: 'recruiter',
+                title: 'AI shortlists against your JD',
+                body: 'One click: every applicant\'s parsed resume is scored against the job description — skill overlap, experience fit, AI reasoning with strengths and gaps. Sort by fit, see "AI pick" flags, and schedule interviews for the top of the list (or add anyone manually).',
+                meta: ['JD-fit score per applicant', 'AI suggests · you decide', 'Manual override always'],
               },
               {
                 step: '04',
-                side: 'system',
-                title: 'AI scores honestly',
-                body: 'The moment the interview ends, scoring runs in the background. Strict rubric — empty answers get low scores, strong answers get high. Strengths, weaknesses, topic breakdown.',
-                meta: ['~30s end-to-end scoring', 'Per-topic breakdown', 'Integrity flags timeline'],
+                side: 'candidate',
+                title: 'Candidate takes the AI voice interview',
+                body: 'Face verification + mic check, then a live speech-to-speech AI that has read their resume — it asks about their actual projects and probes their claimed impact. Hands-free, natural conversation. The link works exactly once.',
+                meta: ['Resume-aware brain', 'Live integrity scoring', 'One-time secure link'],
               },
               {
                 step: '05',
-                side: 'recruiter',
-                title: 'Recruiter reviews the ranked shortlist',
-                body: 'One screen. Sortable, searchable, filtered by status or recommendation. Click a candidate → full report + transcript. No more 50 tabs across LinkedIn / Calendly / Notion.',
-                meta: ['Ranked & filterable', 'Decision dropdown', 'Live cost dashboard'],
+                side: 'system',
+                title: 'AI scores honestly, instantly',
+                body: 'The moment the interview ends, scoring runs in the background. Strict rubric — empty answers get low scores, strong answers get high. Strengths, weaknesses, topic breakdown, integrity timeline.',
+                meta: ['~30s end-to-end scoring', 'Per-topic breakdown', 'Integrity flags timeline'],
               },
               {
                 step: '06',
                 side: 'both',
-                title: 'Decision goes live to the candidate',
-                body: 'Recruiter picks: pending → in_review → in_process → accepted / rejected. Candidate sees the status update in their dashboard within seconds. No more silent rejections.',
-                meta: ['Real-time status', 'No black box', 'Candidate-trustable UX'],
+                title: 'Review, decide — candidate sees it live',
+                body: 'One ranked screen: JD fit, interview score, AI recommendation, integrity — full report + transcript a click away. You pick accepted / rejected; the candidate sees the status update within seconds. Ended an interview by mistake? Reschedule re-arms the same link.',
+                meta: ['Ranked shortlist', 'Real-time status', 'Reschedule safety net'],
               },
             ] as const).map((row, i) => (
               <div key={row.step} data-fade

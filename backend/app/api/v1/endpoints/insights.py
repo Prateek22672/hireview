@@ -25,7 +25,7 @@ router = APIRouter()
 
 # ── System event logging ──────────────────────────────────────────────────────
 # Sources we recognise. Used purely for display labels + filtering.
-SYSTEM_SOURCES = {"browser", "system", "mic", "camera", "stt", "face", "phone", "resume", "ui"}
+SYSTEM_SOURCES = {"browser", "system", "mic", "camera", "stt", "face", "phone", "resume", "ui", "voice_agent"}
 
 
 @router.post("/event")

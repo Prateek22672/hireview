@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, BackgroundTasks
 from sqlalchemy.orm import Session
 from typing import List
 import os, PyPDF2, io
@@ -8,6 +8,7 @@ from app.models.models import Candidate, User, Interview
 from app.schemas.schemas import CandidateCreate, CandidateResponse
 from app.services import ai_service
 from app.services.resume_parser import parse_resume as parse_resume_file
+from app.services.resume_rag import build_candidate_rag
 from app.core.config import settings
 
 router = APIRouter()
@@ -51,6 +52,7 @@ def create_candidate(
 @router.post("/{candidate_id}/upload-resume")
 async def upload_resume(
     candidate_id: str,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_recruiter),
@@ -68,19 +70,45 @@ async def upload_resume(
     public_url = save_bytes(f"resumes/{candidate_id}_{file.filename}", content, ctype)
 
     candidate.resume_url = public_url
-    candidate.resume_text = parsed.text[:8000]   # cap for DB; enough for LLM grounding
+    # 12k cap (was 8k): keeps multi-page senior resumes intact for structuring.
+    candidate.resume_text = parsed.text[:12000]
     candidate.skills = parsed.skills
     candidate.experience_years = parsed.experience_years or candidate.experience_years
     if parsed.phone and not candidate.phone:
         candidate.phone = parsed.phone
+    candidate.rag_status = "building"
     db.commit()
 
+    # Deep pass in the background: LLM structuring → chunking → (optional) embeddings.
+    background_tasks.add_task(build_candidate_rag, candidate_id)
+
     return {
-        "message": "Resume uploaded and parsed",
+        "message": "Resume uploaded and parsed. Resume intelligence building in background.",
         "skills": parsed.skills,
         "experience_years": parsed.experience_years,
         "parsed_method": parsed.parse_method,
+        "rag_status": "building",
     }
+
+
+@router.post("/{candidate_id}/build-rag")
+async def rebuild_rag(
+    candidate_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_recruiter),
+):
+    """(Re)build the resume-intelligence profile + chunks for a candidate.
+    Used for retries after failures and for candidates imported before RAG existed."""
+    candidate = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    if not (candidate.resume_text or "").strip():
+        raise HTTPException(status_code=400, detail="Candidate has no resume text to process")
+    candidate.rag_status = "building"
+    db.commit()
+    background_tasks.add_task(build_candidate_rag, candidate_id)
+    return {"message": "Resume intelligence rebuild started", "rag_status": "building"}
 
 
 @router.get("/", response_model=List[CandidateResponse])
